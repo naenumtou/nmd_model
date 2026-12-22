@@ -1,6 +1,6 @@
 # Non-Maturity Deposit Models (NMD Models)
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&style=for-the-badge)
+![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&style=for-the-badge)
 ![Pandas](https://img.shields.io/badge/pandas-Data%20Analysis-purple?logo=pandas&style=for-the-badge)
 ![NumPy](https://img.shields.io/badge/NumPy-Numerical-green?logo=numpy&style=for-the-badge)
 ![SciPy](https://img.shields.io/badge/SciPy-Scientific%20Computing-blue?logo=scipy&style=for-the-badge)
@@ -41,6 +41,7 @@ Synthetic Data → Behavioral Models → Rate Models → Valuation → Hedging �
 nmd_model/
 ├── model/                                        #Trainned model and parameters (pkl.)
 │   ├── hazard_rate.pkl
+│   ├── survival_model.pkl
 │   ├── ci_model.pkl
 │   ├── hp_model.pkl
 │   ├── gbm_model.pkl
@@ -49,7 +50,6 @@ nmd_model/
 │   ├── beta_model.pkl
 │   ├── threshold_model.pkl
 │   ├── jvd_model.pkl
-│   ├── threshold_model.pkl
 │   ├── runoff_model.pkl
 │   ├── replicating_weights.pkl
 │   ├── yield_curve.pkl
@@ -80,7 +80,8 @@ nmd_model/
 ├── data/          
 │   ├── processed
 │   └── raw/
-|   └── └── nmd_data.parquet
+│       ├── nmd_data.parquet
+│       └── nmd_cohort.parquet
 ├── requirements.txt
 └── README.md
 ```
@@ -90,13 +91,14 @@ Each notebook exports key outputs via `pickle` for downstream use. The diagram b
 
 ```
 NB01: Data Generation
-  └─► nmd_data.parquet
+  └─► nmd_data.parquet, nmd_cohort.parquet
         │
         ├─► NB02: Survival Decay
-        │     └─► hazard_rate.pkl ──────────────────────────────► NB05
+        │     └─► hazard_rate.pkl (hazard by months on book) ───► NB05
+        │     └─► survival_model.pkl (survival curve, stress) 
         │
         ├─► NB03: Stable/Non-Stable
-        │     └─► stable_pct (CI method) ──────────────────────► NB05
+        │     └─► stable_pct (HP method) ──────────────────────► NB05
         │
         ├─► NB04: Deposit Rate Model
         │     └─► γ=0.2072, α=0.0008, β₂=0.0797 ─────────────► NB05, NB06
@@ -134,18 +136,33 @@ NB10: IRRBB Integration
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/8e3a4b45-50f2-4eed-9efb-c5ffed67f0e5" />
 </p>
 
-**Purpose:** Generate 150 months of realistic NMD Data capturing the joint dynamics of market rate, deposit rate, deposit balance, and CDS spread. The real NMD Data is proprietary and varies significantly across institutions. Synthetic data allows full reproducibility and enables stress scenario testing by simply changing seed parameters.
+**Purpose:** Generate 150 months of realistic NMD Data capturing the joint dynamics of market rate, deposit rate, deposit balance, macro-economic variables and CDS spread, together with a cohort panel for behavioural runoff analysis. The real NMD Data is proprietary and varies significantly across institutions. Synthetic data allows full reproducibility, and because the true parameters are known, every model in the repository can be checked against them.
 
-**The four variables are simulated jointly with realistic correlations**
+**Dataset 1: Aggregate monthly data**
 
-| Variable | Model |
-|---|---|
-| Market rate `r_t` | AR(1) on changes |
-| Deposit rate `d_t` | Asymmetric error correction |
-| Balance `D_t` | Log-linear with macro drivers |
-| CDS spread `cs_t` | Log AR(1) |
+| Variable | Unit | Model |
+|---|---|---|
+| Market rate `r_t` | Decimal | AR(1) on levels, long-run mean 5.0% |
+| Repo rate | Decimal | AR(1) on levels, long-run mean 2.5%, correlated with `r_t` (0.80) |
+| Deposit rate `d_t` | Decimal | Partial adjustment toward `0.30·r_t − 0.005`, λ⁺ = 0.15 (rise), λ⁻ = 0.45 (cut) |
+| Balance `D_t` | MB | `Δln D_t = 0.01 − 0.20·(r_t − d_t) − 0.025·1(CDS > 100) + seasonal + ε_t` |
+| Unemployment | Decimal | Independent AR(1), long-run mean 4.0% |
+| CDS spread | bps | Log AR(1) with one injected stress episode |
 
-**Output:** `data/raw/nmd_data.parquet` — 150 rows × 4 columns
+**Dataset 2: Cohort panel**
+
+A new cohort opens every month and is tracked as a closed group, so its balance can only run off. The monthly runoff hazard depends on account age and on the macro environment:
+
+```
+logit h(c, a, t) = logit h0(a) + 30·(repo_t − 2.5%) + 15·(unemp_t − 4.0%) + u_c + v_t + e_ct
+h0(a)            = 0.6% + (2.5% − 0.6%)·exp(−(a − 1) / 12)
+```
+
+New accounts run off at about 2.5% per month and the hazard settles at 0.6% per month once the cohort is seasoned. `u_c`, `v_t` and `e_ct` are the cohort effect, a common monthly shock and idiosyncratic noise.
+
+**Output:**
+- `data/raw/nmd_data.parquet` — 150 rows × 6 columns
+- `data/raw/nmd_cohort.parquet` — 149 cohorts, 11,324 cohort-months (`cohort`, `date`, `mob`, `balance`)
 
 <p align="center">
 <img width="1988" height="1376" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/46b3e615-88c8-40be-8ccf-e87d3e710d4d" />
@@ -156,26 +173,33 @@ NB10: IRRBB Integration
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/fefa8aee-71c2-45fe-84e6-ea68b195db90" />
 </p>
 
-**Purpose:** Measure how quickly deposit balances run off each month using cohort analysis. The aggregated balance series hides vintage effects. Accounts opened during a low rate environment behave differently from those opened during rate hikes. Cohort analysis separates these effects precisely.
+**Purpose:** Measure how quickly deposit balances run off as accounts age, and how the runoff profile shifts under macro stress. The aggregate balance series mixes new and seasoned money: young accounts run off fast while seasoned accounts are sticky. Tracking cohorts by months on book separates this age effect from calendar-time (macro) effects.
 
-**Method — Discrete Hazard Rate:**
-1. Build a balance matrix `B(t, c)` where `t` = observation month, `c` = cohort (origination month)
-2. Compute monthly runoff rate per cohort: `RR(t, c) = 1 − B(t, c) / B(t−1, c)`
-3. Average across all surviving cohorts at time `t`: `h(t) = mean(RR(t, c))`
+**Method — Discrete-time hazard model on cohort data:**
+1. Monthly runoff rate per cohort: `RR(c, t) = 1 − B(c, t) / B(c, t−1)`
+2. Survival triangle: `S(c, a) = B(c, a) / B(c, 0)` by cohort and months on book
+3. Empirical hazard by age, weighted by the balance at risk: `h(a) = Σ_c [B(c, a−1) − B(c, a)] / Σ_c B(c, a−1)`
+4. Hazard model on the logit scale, weighted by the lagged balance, standard errors clustered by calendar month:
+   `logit h(c, a, t) = Σ_k γ_k·1[a ∈ bucket k] + b_repo·(repo_t − mean) + b_unemp·(unemp_t − mean) + ε`
+5. Survival curve at average conditions: `S(a) = S(a−1)·(1 − h(a))`, long-run hazard = hazard of the 61+ months bucket
+6. Stressed survival curve: repo rate +150 bps and unemployment +2 pp fed through the MEV coefficients
 
 **Why not Cox Regression?**
-Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff* that balance declines gradually with no single exit event. Discrete hazard rates capture this continuous erosion.
+Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff* that balance declines gradually with no single exit event. Discrete hazard rates of balance capture this continuous erosion.
 
-**Stressed runoff — two approaches:**
+**Results:**
 
-| Approach | Method | Use Case |
-|---|---|---|
-| Percentile | P95 of `h(t)` | ILAAP Base stress floor |
-| MEV Regression | `h(t) = α + β₁·r_repo + β₂·unemployment + ε` | Macro scenario projection |
+| Item | Value |
+|---|---|
+| Hazard at age 1 | 2.18% per month |
+| Long-run hazard (61+ months) | 0.56% per month |
+| b_repo / b_unemp | 33.0 (t = 11.7) / 14.5 (t = 11.7) |
+| Survival at 1Y / 5Y / 10Y (base) | 81.1% / 57.1% / 40.8% |
+| Survival at 1Y / 5Y / 10Y (stress) | 63.5% / 29.5% / 14.2% |
 
 **Output:**
-- `hazard_rate.pkl` — monthly hazard rates for first 24 months
-- Average base hazard ≈ 3.65% per month
+- `hazard_rate.pkl` — hazard by months on book at average conditions (1 to 120 months)
+- `survival_model.pkl` — fitted hazard model, base and stressed survival curves, long-run hazard
 
 <p align="center">
 <img width="1390" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/49ff41ae-caab-41e0-975c-91a4aeca48b9" />

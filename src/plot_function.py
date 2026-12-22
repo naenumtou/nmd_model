@@ -12,31 +12,29 @@ from src.nmd_floor import price_nmd_floor
 def plot_nmd_data(
     df: pd.DataFrame
 ) -> None:
-    
+
     """
     Plot data for NMD.
 
     Description:
-        Plot visualise all series on NMD Data.
+        Plot visualise all series of the aggregate NMD data and their correlation matrix.
 
     Args:
-        data (pd.DataFrame): NMD Data input.
+        df (pd.DataFrame): Aggregate NMD data indexed by date.
 
     Returns:
         Figure: Showing figure from matplotlib.
     """
 
-    fig = plt.figure(figsize = (20, 14))
-    gs  = GridSpec(3, 3, figure = fig)
+    fig = plt.figure(figsize = (20, 11))
+    gs = GridSpec(2, 3, figure = fig)
 
     plot_specs = [
         #(row, col, columns_to_plot, ylabel, title)
         (0, 0, ["balance"], "MB", "Deposit Balance"),
-        (0, 1, ["market_rate", "deposit_rate","repo_rate"], "Rate", "Interest Rates"),
+        (0, 1, ["market_rate", "deposit_rate", "repo_rate"], "Rate", "Interest Rates"),
         (0, 2, ["unemployment"], "Rate", "Unemployment Rate"),
-        (1, 0, ["cds_spread"], "bps", "CDS Spread"),
-        (1, 1, ["wealth"], "Index", "Client Wealth Index"),
-        (1, 2, ["equity_return"], "Log Ret", "Equity Log-Return")
+        (1, 0, ["cds_spread"], "bps", "CDS Spread")
     ]
 
     colors = ["#2563EB", "#DC2626", "#16A34A", "#9333EA"]
@@ -55,7 +53,7 @@ def plot_nmd_data(
             ax.legend(loc = "best")
 
     # Correlation heatmap
-    ax_corr = fig.add_subplot(gs[2, :])
+    ax_corr = fig.add_subplot(gs[1, 1:])
     corr = df.corr()
     im = ax_corr.imshow(corr, cmap = "RdBu_r", vmin = -1, vmax = 1, aspect = "auto")
     ax_corr.set_xticks(range(len(corr.columns)))
@@ -79,32 +77,30 @@ def plot_nmd_data(
 
 # Plot all analysis for survival model
 def plot_survival_results(
-    cohort_matrix: pd.DataFrame,
-    hazard_rates: pd.Series,
-    worst_case: dict,
-    reg_result: dict,
-    mev_df: pd.DataFrame,
-    mev_cols: list,
-    n_cohorts_to_plot: int = 10
+    triangle: pd.DataFrame,
+    empirical_hazard: pd.DataFrame,
+    model: dict,
+    base_curve: pd.DataFrame,
+    stress_curve: pd.DataFrame,
+    max_age_plot: int = 120
 ) -> None:
 
     """
-    Visualise survival/decay model outputs across four panels.
+    Visualise survival decay model outputs across four panels.
 
     Description:
-        Panel 1 — Cohort survival curves: balance decay over age for selected cohorts.
-        Panel 2 — Snapshot hazard rates vs MEVs: time series comparison.
-        Panel 3 — Hazard rate distribution with worst-case percentile marker.
-        Panel 4 — MEV regression fit: actual vs fitted hazard rates.
+        Panel 1 — Survival triangle: share of opening balance still on book, cohort x months on book.
+        Panel 2 — Hazard by age: balance-weighted empirical hazard vs the hazard model at average MEVs.
+        Panel 3 — Model fit over time: balance-weighted actual vs fitted runoff per calendar month.
+        Panel 4 — Survival curve: base vs MEV stress scenario.
 
     Args:
-        cohort_matrix (pd.DataFrame)    : Cohort balance matrix.
-        hazard_rates (pd.Series)        : Snapshot hazard rate series.
-        worst_case (dict)               : Output from worst_case_runoff().
-        reg_result (dict)               : Output from regress_runoff_on_mev().
-        mev_df (pd.DataFrame)           : MEV DataFrame.
-        mev_cols (list)                 : MEV column names used in regression.
-        n_cohorts_to_plot (int)         : Number of cohort curves to show (default: 10).
+        triangle (pd.DataFrame)         : Output from build_survival_triangle().
+        empirical_hazard (pd.DataFrame) : Output from hazard_by_age().
+        model (dict)                    : Output from fit_hazard_model().
+        base_curve (pd.DataFrame)       : Output from build_survival_curve() at base conditions.
+        stress_curve (pd.DataFrame)     : Output from build_survival_curve() under the stress scenario.
+        max_age_plot (int)              : Last month on book shown in panels 2 and 4 (Default: 120).
 
     Returns:
         Figure: Showing figure from matplotlib.
@@ -112,91 +108,76 @@ def plot_survival_results(
 
     fig, axes = plt.subplots(2, 2, figsize = (14, 10))
     fig.suptitle("Survival Decay Model Results", fontsize = 14, fontweight = "bold")
-    colors = ["#2563EB", "#DC2626", "#16A34A", "#9333EA", "#EA580C"]
 
-    # Panel 1: Cohort survival curves
+    # Panel 1: Survival triangle
     ax = axes[0, 0]
-    step = max(1, cohort_matrix.shape[1] // n_cohorts_to_plot)
-    sampled = cohort_matrix.iloc[:, ::step].dropna(how = "all")
-
-    for i, col in enumerate(sampled.columns[:n_cohorts_to_plot]):
-        cohort_data = sampled[col].dropna()
-        if len(cohort_data) < 2:
-            continue
-        normalised = cohort_data / cohort_data.iloc[0] * 100
-        ax.plot(
-            range(len(normalised)), normalised.values,
-            color=colors[i % len(colors)], alpha = 0.6, linewidth = 1.5
-        )
-
-    ax.axhline(50, color = "grey", linestyle = "--", linewidth = 0.8, label = "50% Survival")
-    ax.axhline(30, color = "#DC2626", linestyle = "--", linewidth = 0.8, label = "30% Survival")
-    ax.set_title("Cohort Survival Curves")
-    ax.set_xlabel("Months since origination")
-    ax.set_ylabel("Surviving balance (%)")
-    ax.legend(loc = "best")
-
-    # Panel 2: Hazard rates vs MEVs
-    ax1 = axes[0, 1]
-    ax2 = ax1.twinx()
-    ax1.plot(
-        hazard_rates.index, hazard_rates.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Hazard rate (Runoff %)"
+    im = ax.imshow(
+        triangle.values * 100, cmap = "Blues", aspect = "auto",
+        vmin = 0, vmax = 100, interpolation = "nearest"
     )
-    ax1.set_ylabel("Hazard rate (%)")
+    tick_idx = np.arange(0, len(triangle), 24)
+    ax.set_yticks(tick_idx)
+    ax.set_yticklabels([triangle.index[i].strftime("%Y-%m") for i in tick_idx])
+    ax.set_title("Survival Triangle (% of opening balance)")
+    ax.set_xlabel("Months on book")
+    ax.set_ylabel("Cohort")
+    plt.colorbar(im, ax = ax, fraction = 0.046, pad = 0.04)
 
-    mev_colors = ["#DC2626", "#16A34A"]
-    for i, col in enumerate(mev_cols):
-        ax2.plot(
-            mev_df.index, mev_df[col].values * 100,
-            color = mev_colors[i % len(mev_colors)],
-            linewidth = 1.0, linestyle = "--", label = col, alpha = 0.7
-        )
-    ax2.set_ylabel("MEV(s)")
-
-    lines1, labels1 = ax1.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    ax1.legend(lines1 + lines2, labels1 + labels2)
-    ax1.set_title("Hazard Rate and MEV(s)")
-    ax1.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
-    ax1.xaxis.set_major_locator(mdates.YearLocator(2))
-
-    # Panel 3: Hazard rate distribution
-    ax = axes[1, 0]
-    dist = worst_case["distribution"] * 100
-    ax.hist(dist, bins = 25, color = "#2563EB", edgecolor="white", alpha = 0.55)
-    ax.axvline(
-        worst_case["worst_case_rate"] * 100, color = "#DC2626",
-        linewidth = 2.0, linestyle = "--",
-        label = f"P{worst_case["percentile"]:.0f} = {worst_case["worst_case_rate"]:.2%}"
+    # Panel 2: Hazard by age
+    ax = axes[0, 1]
+    emp = empirical_hazard.loc[:max_age_plot]
+    ax.scatter(
+        emp.index, emp["hazard"] * 100, s = 12, color = "#2563EB",
+        alpha = 0.6, label = "Empirical (balance-weighted)"
     )
-    ax.axvline(
-        worst_case["mean_rate"] * 100, color = "#16A34A",
-        linewidth = 2.5, label = f"Mean = {worst_case["mean_rate"]:.2%}"
+    ax.step(
+        base_curve.index[1:max_age_plot + 1], base_curve["hazard"].iloc[1:max_age_plot + 1] * 100,
+        where = "mid", color = "#DC2626", linewidth = 2.0, label = "Hazard model (average MEVs)"
     )
-    ax.set_title("Hazard Rate Distribution")
-    ax.set_xlabel("Runoff rate (%)")
-    ax.set_ylabel("Frequency")
-    ax.legend()
-
-    # Panel 4: Regression fit
-    ax = axes[1, 1]
-    fitted = reg_result["fitted"]
-    actual = hazard_rates.reindex(fitted.index)
-    ax.plot(
-        fitted.index, actual.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Hazard rate"
-    )
-    ax.plot(
-        fitted.index, fitted.values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Hazard rate (Fitted)"
-    )
-    ax.set_title("MEV Regression")
+    ax.set_title("Monthly Hazard by Age")
+    ax.set_xlabel("Months on book")
     ax.set_ylabel("Hazard rate (%)")
-    ax.legend()
+    ax.legend(loc = "upper right")
+
+    # Panel 3: Model fit over time
+    ax = axes[1, 0]
+    fit = model["fitted"]
+    by_date = fit.groupby("date").apply(
+        lambda g: pd.Series(
+            {
+                "actual": np.average(g["runoff"], weights = g["lag_balance"]),
+                "fitted": np.average(g["fitted"], weights = g["lag_balance"])
+            }
+        ),
+        include_groups = False
+    )
+    ax.plot(by_date.index, by_date["actual"] * 100, color = "#2563EB", linewidth = 1.5, label = "Actual")
+    ax.plot(
+        by_date.index, by_date["fitted"] * 100, color = "#DC2626",
+        linewidth = 1.5, linestyle = "--", label = "Fitted"
+    )
+    ax.set_title("Portfolio Runoff Rate: Actual vs Fitted")
+    ax.set_ylabel("Runoff rate (%)")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
     ax.xaxis.set_major_locator(mdates.YearLocator(2))
-    
+    ax.legend(loc = "upper right")
+
+    # Panel 4: Survival curve base vs stress
+    ax = axes[1, 1]
+    base = base_curve.loc[:max_age_plot]
+    stress = stress_curve.loc[:max_age_plot]
+    ax.plot(base.index, base["survival"] * 100, color = "#2563EB", linewidth = 2.0, label = "Base")
+    ax.plot(
+        stress.index, stress["survival"] * 100, color = "#DC2626",
+        linewidth = 2.0, linestyle = "--", label = "Stress"
+    )
+    ax.fill_between(base.index, stress["survival"] * 100, base["survival"] * 100, color = "#DC2626", alpha = 0.08)
+    ax.set_title("Survival Curve: Base vs Stress")
+    ax.set_xlabel("Months on book")
+    ax.set_ylabel("Surviving balance (%)")
+    ax.set_ylim(0, 100)
+    ax.legend(loc = "upper right")
+
     plt.tight_layout()
 
     return plt.show()

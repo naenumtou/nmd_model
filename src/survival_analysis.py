@@ -1,4 +1,3 @@
-
 import numpy as np
 import pandas as pd
 import warnings
@@ -7,238 +6,286 @@ from scipy import stats
 
 warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
 
-# Cohort simulation from month series
-def simulate_cohorts(
-    balance: pd.Series,
-    n_cohorts: int,
-    seed: int = 42
+# Cohort runoff rates
+def compute_cohort_runoff(
+    panel: pd.DataFrame
 ) -> pd.DataFrame:
 
     """
-    Simulate a cohort balance matrix from an aggregate balance series.
+    Compute month-over-month runoff rates for every cohort-month.
 
     Description:
-        In practice, each cohort represents a group of accounts opened in the
-        same month. Their balances are tracked over time to observe runoff.
-
-        Since we do not have account-level data, we decompose the aggregate
-        balance into cohorts by:
-        - Assigning a random share of new inflows to each cohort at origination.
-        - Applying cohort-specific decay rates that vary slightly around the
-          aggregate trend, reflecting heterogeneity in depositor behaviour.
-
-        The resulting matrix has shape (n_months, n_cohorts), where entry (t, c)
-        is the surviving balance of cohort c at time t.
+        For cohort c observed in month t at age a (months on book):
+            runoff(c, t) = 1 - B(c, t) / B(c, t - 1)
+        The lagged balance B(c, t - 1) is the exposure at risk and is kept as
+        the weight for hazard aggregation and model estimation. The origination
+        month (mob = 0) has no prior balance and is dropped.
 
     Args:
-        balance (pd.Series)     : Aggregate monthly deposit balance (MB), indexed by date.
-        n_cohorts (int)         : Number of cohorts to simulate.
-        seed (int)              : Random seed for reproducibility.
+        panel (pd.DataFrame): Long-format cohort panel with columns cohort, date, mob, balance.
 
     Returns:
-        pd.DataFrame: Cohort balance matrix shape (n_months, n_cohorts).
-                      Columns are cohort origination dates.
-                      Entry is NaN for periods before the cohort originated.
+        pd.DataFrame: One row per cohort-month with columns:
+            cohort, date, mob, balance, lag_balance, runoff.
     """
 
-    rng = np.random.default_rng(seed)
-    n_months = len(balance)
-    dates = balance.index
-    balances = balance.values
+    out = panel.sort_values(["cohort", "mob"]).copy()
+    out["lag_balance"] = out.groupby("cohort")["balance"].shift(1)
+    out = out[out["mob"] >= 1].copy()
+    out["runoff"] = 1 - out["balance"] / out["lag_balance"]
 
-    # Cohort origination months evenly spaced across the observation window
-    cohort_idx = np.linspace(0, n_months - 2, n_cohorts, dtype = int)
-    matrix = pd.DataFrame(np.nan, index = dates, columns = dates[cohort_idx])
+    return out.reset_index(drop = True)
 
-    for c, orig in enumerate(cohort_idx):
-
-        share = rng.uniform(0.01, 0.04)
-        bal_0 = balances[orig] * share
-
-        # Cohort-specific monthly decay rate (heterogeneous around 2-6%)
-        base_decay = rng.uniform(0.002, 0.01)
-
-        cohort_bal = np.empty(n_months - orig)
-        cohort_bal[0] = bal_0
-
-        for t in range(1, len(cohort_bal)):
-            decay_t = base_decay + rng.normal(0, 0.005)
-            decay_t = np.clip(decay_t, 0.001, 0.20)
-            cohort_bal[t] = cohort_bal[t - 1] * (1 - decay_t)
-
-        matrix.iloc[orig:, c] = cohort_bal
-
-    return matrix
-
-# Runoff rates
-def compute_cohort_runoff_rates(
-    cohort_matrix: pd.DataFrame
+# Survival triangle
+def build_survival_triangle(
+    panel: pd.DataFrame
 ) -> pd.DataFrame:
 
     """
-    Compute month-over-month runoff rates for each cohort.
+    Build the cohort survival triangle (cohort x months on book).
 
     Description:
-        Runoff rate at time t for cohort c is defined as:
-            runoff_rate(t, c) = (Balance(t-1, c) - Balance(t, c)) / Balance(t-1, c)
-                              = 1 - (Balance(t, c) / Balance(t-1, c))
-
-        A positive value indicates balance decline (runoff).
-        A negative value indicates balance growth (net inflow to cohort).
-
-        NaN is returned for the origination period (no prior balance exists)
-        and for any period where the prior balance is zero or NaN.
+        Each cell is the surviving share of the cohort's opening balance:
+            S(c, a) = B(c, a) / B(c, 0)
+        Rows are cohorts (origination month) and columns are months on book.
+        Cells beyond the observation window are NaN, giving the triangle shape.
 
     Args:
-        cohort_matrix (pd.DataFrame): Cohort balance matrix from simulate_cohorts().
-                                      Shape (n_months, n_cohorts).
+        panel (pd.DataFrame): Long-format cohort panel with columns cohort, date, mob, balance.
 
     Returns:
-        pd.DataFrame: Runoff rate matrix, same shape as cohort_matrix.
-                      Values represent decimal runoff rates (e.g., 0.03 = 3%).
+        pd.DataFrame: Survival triangle, index = cohort, columns = mob.
     """
 
-    runoff = 1 - (cohort_matrix / cohort_matrix.shift(1))
+    opening = panel[panel["mob"] == 0].set_index("cohort")["balance"]
+    share = panel["balance"] / panel["cohort"].map(opening)
+    triangle = (
+        panel.assign(survival = share)
+        .pivot(index = "cohort", columns = "mob", values = "survival")
+    )
 
-    return runoff
+    return triangle
 
-# Hazard rate
-def compute_snapshot_hazard_rates(
-    runoff_rates: pd.DataFrame
+# Empirical hazard by age
+def hazard_by_age(
+    runoff_df: pd.DataFrame
+) -> pd.DataFrame:
+
+    """
+    Compute the balance-weighted empirical hazard rate by months on book.
+
+    Description:
+        For each age a, the hazard is the balance lost across all cohorts at
+        that age divided by the balance at risk at the start of the month:
+            h(a) = sum_c [B(c, a - 1) - B(c, a)] / sum_c B(c, a - 1)
+        This is equivalent to the lag-balance weighted mean of the cohort runoff
+        rates, so large cohorts count more than small ones. Calendar-time effects
+        (MEVs) are averaged out across the cohorts observed at each age.
+
+    Args:
+        runoff_df (pd.DataFrame): Output from compute_cohort_runoff().
+
+    Returns:
+        pd.DataFrame: Indexed by mob with columns:
+            hazard (balance-weighted runoff), exposure (balance at risk),
+            n_cohorts (number of cohorts observed).
+    """
+
+    grouped = runoff_df.groupby("mob")
+    exposure = grouped["lag_balance"].sum()
+    lost = grouped.apply(lambda g: (g["lag_balance"] - g["balance"]).sum(), include_groups = False)
+
+    return pd.DataFrame(
+        {
+            "hazard": lost / exposure,
+            "exposure": exposure,
+            "n_cohorts": grouped.size()
+        }
+    )
+
+# Age bucket assignment
+def assign_age_bucket(
+    mob: pd.Series,
+    age_buckets: list
 ) -> pd.Series:
 
     """
-    Compute the cross-cohort average runoff rate for each snapshot (time period).
+    Map months on book to age bucket labels.
 
     Description:
-        For each snapshot t, we take the average runoff rate across all cohorts
-        that are alive at time t. This produces a single discrete hazard rate
-        per period that captures the aggregate deposit decay behaviour.
-
-        These snapshot hazard rates are then used as the dependent variable
-        in the MEV regression (Step 4b).
+        Each bucket is a (start, end) pair of months on book, inclusive.
+        The last bucket may use None as the end to mean "and above".
+        Labels follow the form "1-3", "4-6", ..., "61+".
 
     Args:
-        runoff_rates (pd.DataFrame): Runoff rate matrix from compute_cohort_runoff_rates().
+        mob (pd.Series)     : Months on book (age >= 1).
+        age_buckets (list)  : List of (start, end) tuples, e.g. [(1, 3), (4, 6), (61, None)].
 
     Returns:
-        pd.Series: Monthly snapshot hazard rates, indexed by date.
-                   Name: "hazard_rate".
+        pd.Series: Age bucket label for every row of mob.
     """
 
-    hazard = runoff_rates.mean(axis=1, skipna=True)
-    hazard.name = "hazard_rate"
+    labels = pd.Series(index = mob.index, dtype = "object")
+    for start, end in age_buckets:
+        if end is None:
+            mask = mob >= start
+            labels[mask] = f"{start}+"
+        else:
+            mask = (mob >= start) & (mob <= end)
+            labels[mask] = f"{start}-{end}"
 
-    return hazard
+    return labels
 
-# Worst case
-def worst_case_runoff(
-    hazard_rates: pd.Series,
-    percentile: float = 95.0
-) -> dict:
-
-    """
-    Derive the worst-case runoff rate from the snapshot hazard rate time series.
-
-    Description:
-        The worst-case percentile approach is used when MEV data is unavailable
-        or as a conservative stress assumption. It takes the upper tail of the
-        observed hazard rate distribution as the stressed runoff rate.
-
-        Applied in ILAAP / liquidity stress testing contexts where a single
-        conservative runoff rate is needed for the full horizon.
-
-    Args:
-        hazard_rates (pd.Series) : Snapshot hazard rate series.
-        percentile  (float)      : Percentile to use as worst case (default: 95th).
-
-    Returns:
-        dict: {
-            "worst_case_rate" : float  — worst-case runoff rate (decimal),
-            "percentile"      : float  — percentile used,
-            "mean_rate"       : float  — mean hazard rate,
-            "std_rate"        : float  — std dev of hazard rate,
-            "distribution"    : Series — full clean series (for plotting)
-        }
-    """
-
-    clean = hazard_rates.dropna()
-
-    return {
-        "worst_case_rate": float(np.percentile(clean, percentile)),
-        "percentile": percentile,
-        "mean_rate": float(clean.mean()),
-        "std_rate": float(clean.std()),
-        "distribution": clean
-    }
-
-# Regression of hazard rate
-def regress_runoff_on_mev(
-    hazard_rates: pd.Series,
+# Hazard model
+def fit_hazard_model(
+    runoff_df: pd.DataFrame,
     mev_df: pd.DataFrame,
-    mev_cols: list
+    mev_cols: list,
+    age_buckets: list
 ) -> dict:
 
     """
-    Regress snapshot hazard rates on macro economic variables (MEVs).
+    Fit a discrete-time hazard model with an age profile and MEV sensitivities.
 
     Description:
-        Models the relationship between deposit runoff rates and macro conditions:
-            hazard_rate_t = alpha + beta_1 * MEV_1_t + beta_2 * MEV_2_t + eps_t
+        The cohort-month runoff rate is modelled on the logit scale:
+            logit h(c, a, t) = sum_k gamma_k * 1[a in bucket k]
+                               + sum_j b_j * (MEV_j,t - mean(MEV_j))
+                               + e_ct
+        - One dummy per age bucket and no intercept, so gamma_k is the logit
+          hazard of bucket k at the average macro environment.
+        - MEVs are demeaned over the sample so the age profile is read at
+          average conditions; b_j gives the logit change per unit of MEV.
 
-        Allows the bank to project runoff rates under different macro scenarios
-        (e.g., rising rates, rising unemployment).
+        Estimation is weighted least squares with the lagged balance as weight,
+        consistent with the balance-weighted hazard definition.
 
-        OLS is used with an intercept. The function computes:
-        - Coefficients, t-statistics, p-values
-        - R-squared and adjusted R-squared
-        - Fitted values and residuals
+        Standard errors are clustered by calendar month: all cohorts observed in
+        the same month share the same MEV values and common shocks, so treating
+        cohort-months as independent would overstate precision.
 
     Args:
-        hazard_rates (pd.Series)    : Snapshot hazard rates (dependent variable).
-        mev_df (pd.DataFrame)       : DataFrame containing MEV series, indexed by date.
-        mev_cols (list)             : Column names in mev_df to use as regressors.
+        runoff_df (pd.DataFrame)    : Output from compute_cohort_runoff().
+        mev_df (pd.DataFrame)       : Macro-economic variables indexed by date.
+        mev_cols (list)             : MEV column names used as regressors.
+        age_buckets (list)          : List of (start, end) tuples of months on book; None end = "and above".
 
     Returns:
         dict: {
-            "coefficients" : Series — estimated coefficients (including intercept),
+            "coefficients" : Series — gamma_k (age buckets) and b_j (MEVs),
+            "std_error"    : Series — clustered standard errors,
             "tstat"        : Series — t-statistics,
-            "pvalue"       : Series — p-values,
-            "r2"           : float  — R-squared,
-            "adj_r2"       : float  — adjusted R-squared,
-            "fitted"       : Series — fitted values,
-            "residuals"    : Series — OLS residuals
+            "pvalue"       : Series — p-values (t-distribution, G - 1 degrees of freedom),
+            "r2"           : float  — weighted R-squared on the logit scale,
+            "n_obs"        : int    — number of cohort-months,
+            "n_clusters"   : int    — number of calendar months,
+            "mev_mean"     : Series — sample means used to demean the MEVs,
+            "age_buckets"  : list   — age bucket definition,
+            "bucket_labels": list   — age bucket labels in model order,
+            "mev_cols"     : list   — MEV column names,
+            "fitted"       : DataFrame — date, lag_balance, runoff and fitted hazard per cohort-month
         }
     """
 
-    combined = pd.concat([hazard_rates, mev_df[mev_cols]], axis=1).dropna()
-    y = combined.iloc[:, 0].values
-    X_raw = combined[mev_cols].values
-    X = np.column_stack([np.ones(len(y)), X_raw])
+    data = runoff_df.merge(mev_df[mev_cols], left_on = "date", right_index = True, how = "left").dropna()
+    data = data[(data["runoff"] > 0) & (data["runoff"] < 1)]
 
-    beta = np.linalg.lstsq(X, y, rcond = None)[0]
-    fitted = X @ beta
-    residuals = y - fitted
+    # Design matrix: age bucket dummies + demeaned MEVs
+    data["bucket"] = assign_age_bucket(data["mob"], age_buckets)
+    bucket_labels = [f"{s}+" if e is None else f"{s}-{e}" for s, e in age_buckets]
+    dummies = pd.get_dummies(data["bucket"])[bucket_labels].astype(float)
+    mev_mean = mev_df[mev_cols].mean()
+    mev_centered = data[mev_cols] - mev_mean
 
-    n, k = X.shape
-    sse = np.sum(residuals ** 2)
-    sst = np.sum((y - y.mean()) ** 2)
-    r2 = 1 - sse / sst
-    adj_r2 = 1 - (1 - r2) * (n - 1) / (n - k)
+    X = np.column_stack([dummies.values, mev_centered.values])
+    y = np.log(data["runoff"].values / (1 - data["runoff"].values))
+    w = data["lag_balance"].values / data["lag_balance"].mean()
 
-    sigma2 = sse / (n - k)
-    se = np.sqrt(sigma2 * np.linalg.inv(X.T @ X).diagonal())
+    # Weighted least squares
+    xtwx = X.T @ (X * w[:, None])
+    xtwx_inv = np.linalg.inv(xtwx)
+    beta = xtwx_inv @ (X.T @ (w * y))
+    resid = y - X @ beta
+
+    # Cluster-robust covariance by calendar month
+    scores = pd.DataFrame(X * (w * resid)[:, None]).groupby(data["date"].values).sum().values
+    n_obs, k = X.shape
+    n_clusters = scores.shape[0]
+    correction = (n_clusters / (n_clusters - 1)) * ((n_obs - 1) / (n_obs - k))
+    cov = correction * xtwx_inv @ (scores.T @ scores) @ xtwx_inv
+    se = np.sqrt(np.diag(cov))
     tstat = beta / se
-    pvalue = 2 * (1 - stats.t.cdf(np.abs(tstat), df = n - k))
+    pvalue = 2 * (1 - stats.t.cdf(np.abs(tstat), df = n_clusters - 1))
 
-    col_names = ["intercept"] + mev_cols
+    y_bar = np.sum(w * y) / np.sum(w)
+    r2 = 1 - np.sum(w * resid ** 2) / np.sum(w * (y - y_bar) ** 2)
+
+    names = bucket_labels + list(mev_cols)
 
     return {
-        "coefficients": pd.Series(beta, index = col_names, name = "coefficient"),
-        "tstat": pd.Series(tstat, index = col_names, name = "t_stat"),
-        "pvalue": pd.Series(pvalue, index = col_names, name = "p_value"),
-        "r2": r2,
-        "adj_r2": adj_r2,
-        "fitted": pd.Series(fitted, index = combined.index, name = "fitted"),
-        "residuals": pd.Series(residuals, index = combined.index, name = "residuals")
+        "coefficients": pd.Series(beta, index = names, name = "coefficient"),
+        "std_error": pd.Series(se, index = names, name = "std_error"),
+        "tstat": pd.Series(tstat, index = names, name = "t_stat"),
+        "pvalue": pd.Series(pvalue, index = names, name = "p_value"),
+        "r2": float(r2),
+        "n_obs": int(n_obs),
+        "n_clusters": int(n_clusters),
+        "mev_mean": mev_mean,
+        "age_buckets": age_buckets,
+        "bucket_labels": bucket_labels,
+        "mev_cols": list(mev_cols),
+        "fitted": pd.DataFrame(
+            {
+                "date": data["date"].values,
+                "lag_balance": data["lag_balance"].values,
+                "runoff": data["runoff"].values,
+                "fitted": 1 / (1 + np.exp(-(X @ beta)))
+            }
+        )
     }
+
+# Survival curve from the hazard model
+def build_survival_curve(
+    model: dict,
+    max_age: int,
+    mev_shock: dict = None
+) -> pd.DataFrame:
+
+    """
+    Project the hazard and survival curve by age from the fitted hazard model.
+
+    Description:
+        For each age a, the logit hazard is the coefficient of its age bucket
+        plus the MEV contribution sum_j b_j * shock_j, where shock_j is the
+        deviation of MEV j from its sample mean (zero = base, average conditions):
+            h(a) = 1 / (1 + exp(-(gamma_k(a) + sum_j b_j * shock_j)))
+        The survival curve is the share of the opening balance still on book:
+            S(0) = 1,  S(a) = S(a - 1) * (1 - h(a))
+
+    Args:
+        model (dict)        : Output from fit_hazard_model().
+        max_age (int)       : Last month on book to project.
+        mev_shock (dict)    : MEV deviations from the sample mean, e.g. {"repo_rate": 0.015} (Default: None = base).
+
+    Returns:
+        pd.DataFrame: Indexed by mob (0 to max_age) with columns:
+            hazard (NaN at mob 0), survival.
+    """
+
+    coef = model["coefficients"]
+    mev_shock = mev_shock or {}
+    shift = sum(coef[col] * mev_shock.get(col, 0.0) for col in model["mev_cols"])
+
+    age = pd.Series(np.arange(1, max_age + 1))
+    buckets = assign_age_bucket(age, model["age_buckets"])
+    logit_h = coef[buckets].values + shift
+    hazard = 1 / (1 + np.exp(-logit_h))
+    survival = np.concatenate([[1.0], np.cumprod(1 - hazard)])
+
+    return pd.DataFrame(
+        {
+            "hazard": np.concatenate([[np.nan], hazard]),
+            "survival": survival
+        },
+        index = pd.Index(np.arange(max_age + 1), name = "mob")
+    )

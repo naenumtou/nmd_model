@@ -270,59 +270,6 @@ def generate_cds_spread(
 
     return np.exp(log_cds).clip(10, 600)
 
-# Generate client wealth index
-def generate_wealth_and_equity(
-    n: int,
-    rng: np.random.Generator
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-
-    """
-    Generate client wealth index, equity log-returns, and equity implied volatility.
-
-    Description:
-        - Wealth: grows with a positive trend, partially driven by equity returns
-          (reflecting the typical composition of household wealth).
-        - Equity return: random walk with drift (log-normal price process).
-        - Equity vol: mean-reverting process negatively correlated with equity
-          returns (leverage effect — volatility rises when prices fall).
-
-        These series are used as explanatory variables in the Wealth Allocation
-        (Bernoulli-Beta mixture) model.
-
-    Args:
-        n (int)                     : Number of periods.
-        rng (np.random.Generator)   : NumPy random generator instance.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray, np.ndarray]: (wealth_index, equity_return, equity_vol)
-    """
-
-    # Equity log-returns
-    eq_ret = rng.normal(0.005, 0.035, n) #~6% annual drift
-
-    # Equity implied vol (leverage effect: high vol when returns are low)
-    eq_vol = np.empty(n)
-    eq_vol[0] = 0.18
-    vol_eps = rng.standard_normal(n)
-    for t in range(1, n):
-        eq_vol[t] = (
-            0.18
-            + 0.75 * (eq_vol[t - 1] - 0.18)
-            - 0.10 * eq_ret[t] #Leverage effect
-            + 0.015 * vol_eps[t]
-        )
-    eq_vol = np.clip(eq_vol, 0.05, 0.80)
-
-    # Wealth index: trend + equity component
-    wealth = np.empty(n)
-    wealth[0] = 1000.0 #Index base = 1,000
-    wealth_eps = rng.normal(0, 0.005, n)
-    for t in range(1, n):
-        delta_w = 0.003 + 0.40 * eq_ret[t] + wealth_eps[t]
-        wealth[t] = wealth[t - 1] * np.exp(delta_w)
-
-    return wealth, eq_ret, eq_vol
-
 # Combined all series
 def generate_nmd_dataset(
     n_months: int,
@@ -331,17 +278,18 @@ def generate_nmd_dataset(
 ) -> pd.DataFrame:
 
     """
-    Generate a complete synthetic NMD dataset for all downstream models.
+    Generate the aggregate synthetic NMD dataset for all downstream models.
 
     Description:
-        Orchestrates all individual generator functions and assembles the
+        Orchestrates the individual generator functions and assembles the
         results into a single DataFrame indexed by month-end dates.
         The relationships embedded in the data are:
-        - deposit_rate partially tracks market_rate (beta = 0.30)
-        - balance responds to opportunity cost and CDS stress
-        - repo_rate and market_rate are positively correlated
-        - equity_vol is negatively correlated with equity_return
-        - wealth is driven by equity returns and a trend
+        - market_rate and repo_rate follow correlated AR(1) processes (corr = 0.80)
+        - deposit_rate follows a partial adjustment toward 0.30 * market_rate - 0.005,
+          with asymmetric speeds (lambda+ = 0.15, lambda- = 0.45)
+        - balance responds to opportunity cost (market_rate - deposit_rate),
+          CDS stress (CDS > 100 bps) and a quarterly seasonal pattern
+        - unemployment is an independent AR(1) macro-economic variable
 
     Args:
         n_months (int)              : Number of monthly observations.
@@ -349,9 +297,8 @@ def generate_nmd_dataset(
         rng (np.random.Generator)   : NumPy random generator instance.
 
     Returns:
-        pd.DataFrame: Monthly NMD dataset with columns:
-            date, balance, deposit_rate, market_rate, repo_rate,
-            unemployment, cds_spread, wealth, equity_return, equity_vol.
+        pd.DataFrame: Monthly NMD dataset indexed by date with columns:
+            balance, deposit_rate, market_rate, repo_rate, unemployment, cds_spread.
     """
 
     # Rates
@@ -381,9 +328,6 @@ def generate_nmd_dataset(
         rng = rng
     )
 
-    # Wealth & equity 
-    wealth, equity_return, equity_vol = generate_wealth_and_equity(n_months, rng)
-
     # Assemble DataFrame
     dates = pd.date_range(start = start_date, periods = n_months, freq = "ME")
 
@@ -395,11 +339,110 @@ def generate_nmd_dataset(
             "market_rate": market_rate,
             "repo_rate": repo_rate,
             "unemployment": unemployment,
-            "cds_spread": cds_spread,
-            "wealth": wealth,
-            "equity_return": equity_return,
-            "equity_vol": equity_vol
+            "cds_spread": cds_spread
         }
     ).set_index("date")
 
     return df
+
+# Generate cohort panel
+def generate_cohort_panel(
+    df: pd.DataFrame,
+    rng: np.random.Generator,
+    h_start: float = 0.025,
+    h_long_run: float = 0.006,
+    tau: float = 12.0,
+    b_repo: float = 30.0,
+    b_unemp: float = 15.0,
+    repo_ref: float = 0.025,
+    unemp_ref: float = 0.040,
+    sigma_cohort: float = 0.10,
+    sigma_time: float = 0.10,
+    sigma_noise: float = 0.15
+) -> pd.DataFrame:
+
+    """
+    Generate a deposit cohort panel with a known age- and MEV-driven runoff hazard.
+
+    Description:
+        A new cohort of accounts is opened every month. Each cohort is a closed
+        group (no further inflows), so its balance can only run off. The opening
+        balance is a random 1-3% share of the aggregate balance in that month.
+
+        The monthly runoff hazard of cohort c at age a (months on book) in month t is:
+            logit h(c, a, t) = logit h0(a)
+                               + b_repo  * (repo_t - repo_ref)
+                               + b_unemp * (unemp_t - unemp_ref)
+                               + u_c + v_t + e_ct
+        where
+            h0(a) = h_long_run + (h_start - h_long_run) * exp(-(a - 1) / tau)
+        is the baseline hazard: new accounts run off quickly and the hazard
+        settles at h_long_run once the cohort is seasoned. u_c ~ N(0, sigma_cohort)
+        is a persistent cohort effect, v_t ~ N(0, sigma_time) is a common shock shared
+        by all cohorts in month t (unexplained by the MEVs), and e_ct ~ N(0, sigma_noise)
+        is idiosyncratic monthly noise.
+
+        Balances evolve as B(c, a) = B(c, a - 1) * (1 - h(c, a, t)).
+
+        The reference levels repo_ref and unemp_ref are the long-run means of the
+        AR(1) processes that generate the two MEVs.
+
+    Args:
+        df (pd.DataFrame)           : Aggregate dataset from generate_nmd_dataset().
+        rng (np.random.Generator)   : NumPy random generator instance (Independent of the aggregate stream).
+        h_start (float)             : Baseline hazard at age 1 (Default: 0.025).
+        h_long_run (float)          : Baseline hazard of seasoned cohorts (Default: 0.006).
+        tau (float)                 : Seasoning speed of the baseline hazard in months (Default: 12).
+        b_repo (float)              : Logit sensitivity to the repo rate (Default: 30).
+        b_unemp (float)             : Logit sensitivity to the unemployment rate (Default: 15).
+        repo_ref (float)            : Reference level of the repo rate (Default: 0.025).
+        unemp_ref (float)           : Reference level of the unemployment rate (Default: 0.040).
+        sigma_cohort (float)        : Std of the cohort effect on the logit scale (Default: 0.10).
+        sigma_time (float)          : Std of the common monthly shock on the logit scale (Default: 0.10).
+        sigma_noise (float)         : Std of the monthly noise on the logit scale (Default: 0.15).
+
+    Returns:
+        pd.DataFrame: Long-format panel with columns:
+            cohort (origination month-end), date, mob (months on book), balance.
+    """
+
+    dates = df.index
+    n = len(dates)
+    mev_shift = (
+        b_repo * (df["repo_rate"].values - repo_ref)
+        + b_unemp * (df["unemployment"].values - unemp_ref)
+    )
+    time_shock = rng.normal(0, sigma_time, n) #Common to all cohorts in the same month
+
+    rows = []
+    for t0 in range(n - 1):
+        n_age = n - t0
+        age = np.arange(1, n_age)
+
+        # Baseline hazard by age and the MEV shift of each calendar month
+        h0 = h_long_run + (h_start - h_long_run) * np.exp(-(age - 1) / tau)
+        logit_h = (
+            np.log(h0 / (1 - h0))
+            + mev_shift[t0 + 1:]
+            + time_shock[t0 + 1:]
+            + rng.normal(0, sigma_cohort)
+            + rng.normal(0, sigma_noise, n_age - 1)
+        )
+        hazard = 1 / (1 + np.exp(-logit_h))
+
+        # Closed cohort balance path
+        bal_0 = df["balance"].iloc[t0] * rng.uniform(0.01, 0.03)
+        balance = bal_0 * np.concatenate([[1.0], np.cumprod(1 - hazard)])
+
+        rows.append(
+            pd.DataFrame(
+                {
+                    "cohort": dates[t0],
+                    "date": dates[t0:],
+                    "mob": np.arange(n_age),
+                    "balance": balance
+                }
+            )
+        )
+
+    return pd.concat(rows, ignore_index = True)
