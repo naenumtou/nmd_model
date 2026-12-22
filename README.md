@@ -77,6 +77,9 @@ nmd_model/
 │   ├── wealth_allocation.py
 │   ├── reporting.py
 │   └── plot_function.py
+├── images/                                       #Result charts used in README
+│   ├── 01_data_generation.png
+│   └── 02_survival_decay.png
 ├── data/          
 │   ├── processed
 │   └── raw/
@@ -165,7 +168,7 @@ New accounts run off at about 2.5% per month and the hazard settles at 0.6% per 
 - `data/raw/nmd_cohort.parquet` — 149 cohorts, 11,324 cohort-months (`cohort`, `date`, `mob`, `balance`)
 
 <p align="center">
-<img width="1988" height="1376" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/46b3e615-88c8-40be-8ccf-e87d3e710d4d" />
+<img width="1988" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/01_data_generation.png" />
 </p>
 
 ### 2. Survival Decay Model
@@ -202,7 +205,7 @@ Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff*
 - `survival_model.pkl` — fitted hazard model, base and stressed survival curves, long-run hazard
 
 <p align="center">
-<img width="1390" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/49ff41ae-caab-41e0-975c-91a4aeca48b9" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/02_survival_decay.png" />
 </p>
 
 ### 3. Stable / Non-Stable Decomposition
