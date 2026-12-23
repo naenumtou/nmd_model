@@ -42,14 +42,8 @@ nmd_model/
 ├── model/                                        #Trainned model and parameters (pkl.)
 │   ├── hazard_rate.pkl
 │   ├── survival_model.pkl
-│   ├── ci_model.pkl
-│   ├── hp_model.pkl
-│   ├── gbm_model.pkl
-│   ├── ddm_model.pkl
-│   ├── ddy_model.pkl
-│   ├── beta_model.pkl
+│   ├── stable_model.pkl
 │   ├── threshold_model.pkl
-│   ├── jvd_model.pkl
 │   ├── runoff_model.pkl
 │   ├── replicating_weights.pkl
 │   ├── yield_curve.pkl
@@ -79,7 +73,9 @@ nmd_model/
 │   └── plot_function.py
 ├── images/                                       #Result charts used in README
 │   ├── 01_data_generation.png
-│   └── 02_survival_decay.png
+│   ├── 02_survival_decay.png
+│   ├── 03_stable_nonstable.png
+│   └── 04_deposit_rate_model.png
 ├── data/          
 │   ├── processed
 │   └── raw/
@@ -101,10 +97,10 @@ NB01: Data Generation
         │     └─► survival_model.pkl (survival curve, stress) 
         │
         ├─► NB03: Stable/Non-Stable
-        │     └─► stable_pct (HP method) ──────────────────────► NB05
+        │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB08
         │
         ├─► NB04: Deposit Rate Model
-        │     └─► γ=0.2072, α=0.0008, β₂=0.0797 ─────────────► NB05, NB06
+        │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06, NB08
         │
         ├─► NB05: Deposit Decay
         │     └─► core_balance=3,823 MB, WAL=2.85Y ───────────► NB06, NB08, NB09, NB10
@@ -213,19 +209,27 @@ Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff*
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/efbe6d3d-2316-42fc-9e7f-5c4158d38c99" />
 </p>
 
-**Purpose:** Decompose total balance into core and non-core (volatile) portions, subject to BCBS 368 regulatory caps. This decomposition matters because only the stable portion can be invested long term. Investing volatile balances in long duration assets creates liquidity risk.
+**Purpose:** Separate the deposit balance into a stable portion, which is expected to stay through a severe outflow, and a non-stable portion, which may leave. Only the stable portion can be invested long term. Investing volatile balances in long duration assets creates liquidity risk.
 
-#### 3.1 Confidence Interval
-OLS regression of balance on time trend, using the lower 95% CI as the core floor:
+**Method — 12-month Volume-at-Risk:**
+
+Monthly log changes of the balance are treated as independent normal draws (geometric Brownian motion). Over a 12-month horizon the worst balance change at 99% confidence is:
 ```
-stable_pct = mean(lower_CI) / mean(balance)
+shock      = exp(12·μ + z₀.₀₁·σ·√12) − 1
+stable_pct = 1 + shock
 ```
-#### 3.2 Hodrick-Prescott
-Decomposes balance into trend and cycle using λ = 1,600. The cycle component is non-core.
-#### 3.3 Geometric Brownian Motion
-Simulates worst-case paths using historical log-return volatility. Balances below the P5 quantile are non-core.
-#### 3.4 Drawdowm Analysis
-Maximum historical MoM or YoY decline percentage is treated as the non-corefraction.
+- A 12-month horizon matches the one-year view of liquidity and repricing risk and captures seasonal outflows that a one-month view misses.
+- The √12 scaling needs monthly changes to be serially uncorrelated (lag-1 autocorrelation = 0.07).
+- Backtest: the shock is compared with every observed 12-month balance change.
+
+**Results:**
+| Item | Value |
+|---|---|
+| Monthly volatility (σ) | 1.93% |
+| Worst 12-month change (99%) | −14.4% |
+| Stable / Non-stable | 85.6% / 14.4% |
+| Stable / Non-stable balance (latest) | 4,315.6 / 724.0 MB |
+| Worst observed 12-month change | −13.4% (0 breaches in 138 windows) |
 
 **BCBS 368 Regulatory Caps:**
 | Segment | Max Core % | Max WAL |
@@ -234,10 +238,10 @@ Maximum historical MoM or YoY decline percentage is treated as the non-corefract
 | Retail Non-transactional | 70% | 4.5Y |
 | Wholesale | 50% | 4.0Y |
 
-**Output:** HP Method `stable_pct = 96.36%` on the synthetic data.
+**Output:** `stable_model.pkl`
 
 <p align="center">
-<img width="1390" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/691b6eb9-4ca4-4969-a8cf-c316dec8e1e7" />
+<img width="1990" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/03_stable_nonstable.png" />
 </p>
 
 ### 4. Deposit Rate Model
@@ -245,30 +249,32 @@ Maximum historical MoM or YoY decline percentage is treated as the non-corefract
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/7710d3d3-0453-4fe1-940e-1d0e889f589d" />
 </p>
 
-**Purpose:** Model how deposit rates respond to changes in market rates considering both in the short run and long run. The pass-through speed determines how quickly the bank's funding cost increases when rates rise. Slow pass-through means sticky deposit rates that wider spreads for longer where creating implicit duration risk.
+**Purpose:** Model how deposit rates respond to changes in market rates, both how much is passed through in the long run and how fast. The pass-through speed determines how quickly the bank's funding cost increases when rates rise. Slow pass-through means sticky deposit rates that keep spreads wide for longer, creating implicit duration risk.
 
-#### 4.1 Beta Regression (Long-run Pass-through)
+**Method — Asymmetric threshold (partial adjustment) model:**
 ```
-d = α + β·r   →   β = 0.2072
+d*_t = β·r_t − g                                   (long-run equilibrium)
+d_t  = d_{t−1} + λ_t·(d*_t − d_{t−1}) + ε_t
+λ_t  = λ⁺ if d*_t > d_{t−1} (bank should raise),  λ⁻ otherwise (bank should cut)
 ```
-A 100bps rise in market rates produces only a 20.72bps rise in deposit rates in the long run.
-#### 4.2 Threshold Model
-Banks raise deposit rates slowly (λ⁺ = 0.15) but cut them quickly (λ⁻ = 0.45) — protecting margins on the way down. Also estimates bank spread `α = 0.0008`.
-#### 4.3 Jarrow Ven Deventer
-```
-Δd_t = β₀ + β₁·t + β₂·Δr_t   →   β₂ = 0.0797
-```
-Only ~7.97% of any rate change passes through to deposit rates in the same month.
+All four parameters are estimated together by non-linear least squares. A static regression `d = α + β·r` understates β, because the deposit rate only catches up with the market gradually. The half-life of a gap is `ln 0.5 / ln(1 − λ)` months.
 
-**Output:**
+**Results:**
 | Parameter | Value | Meaning |
 |---|---|---|
-| γ (gamma) | 0.2072 | Long-run pass-through |
-| α (alpha) | 0.0008 | Bank spread |
-| β₂ (beta_2) | 0.0797 | Short-term pass-through |
+| β | 0.299 (t = 13.6) | Long-run pass-through: a 100 bps market move ends up as 29.9 bps on deposits |
+| g | 0.0050 (t = 4.7) | Equilibrium bank spread (50 bps) |
+| λ⁺ | 0.174 | Rate rise: half-life 3.6 months |
+| λ⁻ | 0.519 | Rate cut: half-life 0.9 months |
+
+Banks raise deposit rates slowly but cut them quickly, protecting margins on the way down. The asymmetry is significant (Wald test of λ⁺ = λ⁻: p-value = 0.001). One-step RMSE is 5.1 bps.
+
+**Core balance:** `Core = Stable × (1 − β) = 85.6% × (1 − 0.299) = 60.0%` of the total balance.
+
+**Output:** `threshold_model.pkl`
 
 <p align="center">
-<img width="1389" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/d483dd50-e5d4-4284-9458-1919f847b790" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/04_deposit_rate_model.png" />
 </p>
 
 ### 5. Deposit Decay Model

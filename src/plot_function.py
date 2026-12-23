@@ -185,304 +185,175 @@ def plot_survival_results(
 # Plot all analysis for stable model
 def plot_stable_results(
     balance: pd.Series,
-    ci_result: dict,
-    hp_result: dict,
-    dd_monthly: dict,
-    dd_yearly: dict,
-    gbm_result: dict
+    var_result: dict,
+    backtest: dict
 ) -> None:
 
     """
-    Visualise stable/non-stable decomposition results across all four methods.
+    Visualise Volume-at-Risk stable / non-stable results across three panels.
 
     Description:
-        Panel 1 — CI Method: actual balance, fitted trend, and core (lower CI).
-        Panel 2 — HP Filter: actual balance, HP trend, and core (lower bound).
-        Panel 3 — GBM: log return distribution with shock threshold.
-        Panel 4 — Drawdown: monthly and yearly drawdown time series.
-
+        Panel 1 — Balance split: stable and non-stable portions of the balance over time.
+        Panel 2 — Monthly log changes: histogram with the fitted normal distribution.
+        Panel 3 — Backtest: observed H-month balance changes against the Volume-at-Risk shock.
 
     Args:
-        balance (pd.Series)     : Aggregate deposit balance series.
-        ci_result (dict)        : Output from stable_ci_method().
-        hp_result (dict)        : Output from stable_hp_filter().
-        dd_monthly (dict)       : Output from stable_drawdown(horizon='monthly').
-        dd_yearly (dict)        : Output from stable_drawdown(horizon='yearly').
-        gbm_result (dict)       : Output from stable_gbm().
+        balance (pd.Series) : Monthly deposit balance indexed by date.
+        var_result (dict)   : Output from estimate_volume_at_risk().
+        backtest (dict)     : Output from backtest_volume_at_risk().
 
     Returns:
         Figure: Showing figure from matplotlib.
     """
 
-    fig, axes = plt.subplots(2, 2, figsize = (14, 10))
-    fig.suptitle("Stable / Non-Stable Decomposition", fontsize = 14, fontweight = "bold")
+    fig, axes = plt.subplots(1, 3, figsize = (20, 6))
+    fig.suptitle("Stable / Non-Stable Decomposition (Volume-at-Risk)", fontsize = 14, fontweight = "bold")
 
     fmt = mdates.DateFormatter("%Y")
     loc = mdates.YearLocator(2)
 
-    # Panel 1: CI Method
-    ax = axes[0, 0]
-    ax.plot(
-        balance.index,
-        balance.values,
-        color = "#2563EB",
-        linewidth = 1.5,
-        label = "Deposit balance"
-    )
-    ax.plot(
-        balance.index,
-        ci_result["fitted"].values,
-        color = "#EA580C",
-        linewidth = 1.0,
-        linestyle = "--",
-        label = "Deposit balance (Fitted)"
-    )
-    ax.fill_between(
-        balance.index,
-        ci_result["core"].values,
-        ci_result["fitted"].values,
-        alpha = 0.20,
-        color = "#DC2626",
-        label = "Volatile"
-    )
-    ax.plot(
-        balance.index,
-        ci_result["core"].values,
-        color = "#16A34A",
-        linewidth = 1.5,
-        label = f"Core (Stable {ci_result['stable_pct']:.2%})"
-    )
-    ax.set_title("Confidence Interval Method")
-    ax.set_ylabel("Balance")
-    ax.legend()
+    # Panel 1: Balance split
+    ax = axes[0]
+    stable = balance * var_result["stable_pct"]
+    ax.fill_between(balance.index, 0, stable, color = "#2563EB", alpha = 0.35, label = f"Stable ({var_result['stable_pct']:.1%})")
+    ax.fill_between(balance.index, stable, balance, color = "#DC2626", alpha = 0.35, label = f"Non-stable ({var_result['non_stable_pct']:.1%})")
+    ax.plot(balance.index, balance, color = "#1E293B", linewidth = 1.2, label = "Balance")
+    ax.set_title("Deposit Balance Split")
+    ax.set_ylabel("MB")
+    ax.set_ylim(0, balance.max() * 1.1)
+    ax.legend(loc = "lower right")
     ax.xaxis.set_major_formatter(fmt)
     ax.xaxis.set_major_locator(loc)
 
-    # Panel 2: HP Filter
-    ax = axes[0, 1]
+    # Panel 2: Monthly log changes
+    ax = axes[1]
+    x = var_result["log_change"] * 100
+    ax.hist(x, bins = 25, density = True, color = "#2563EB", alpha = 0.6, edgecolor = "white", label = "Observed")
+    grid = np.linspace(x.min() * 1.2, x.max() * 1.2, 200)
     ax.plot(
-        balance.index,
-        balance.values,
-        color = "#2563EB",
-        linewidth = 1.5,
-        label = "Deposit balance"
+        grid, stats.norm.pdf(grid, var_result["mu"] * 100, var_result["sigma"] * 100),
+        color = "#DC2626", linewidth = 2.0, label = f"Normal (sigma = {var_result['sigma']:.2%})"
     )
-    ax.plot(
-        balance.index,
-        hp_result["trend"].values,
-        color = "#EA580C",
-        linewidth = 1.0,
-        linestyle = "--",
-        label = f"Deposit balance (Fitted) (λ: {hp_result['lambda']:.0f})"
-    )
-    ax.fill_between(
-        balance.index,
-        hp_result["core"].values,
-        hp_result["trend"].values,
-        alpha = 0.20,
-        color = "#DC2626",
-        label = "Volatile"
-    )
-    ax.plot(
-        balance.index,
-        hp_result["core"].values,
-        color = "#16A34A",
-        linewidth = 1.5,
-        label = f"Core (Stable {hp_result['stable_pct']:.2%})"
-    )
-    ax.set_title("HP Filter Method")
-    ax.set_ylabel("Balance")
-    ax.legend()
-    ax.xaxis.set_major_formatter(fmt)
-    ax.xaxis.set_major_locator(loc)
-
-    # Panel 3: GBM log return distribution
-    ax = axes[1, 0]
-    log_ret = gbm_result["log_returns"] * 100
-    ax.hist(
-        log_ret,
-        bins = 30,
-        color = "#2563EB",
-        alpha = 0.55,
-        edgecolor = "white",
-        density = True
-    )
-
-    x_range = np.linspace(log_ret.min(), log_ret.max(), 300)
-    pdf = stats.norm.pdf(x_range, gbm_result["mu"] * 100, gbm_result["sigma"] * 100)
-    ax.plot(
-        x_range,
-        pdf,
-        color = "#EA580C",
-        linewidth = 1.5,
-        label = "Normal fit"
-    )
-
-    shock_pct = gbm_result["shock"] * 100
-    ax.axvline(
-        shock_pct,
-        color = "#DC2626",
-        linewidth = 2.5,
-        linestyle = "--",
-        label = f"Shock ({gbm_result['confidence']:.0%} CI): {shock_pct:.2f}%"
-    )
-    ax.set_title("GBM Model")
-    ax.set_xlabel("Log return")
+    ax.set_title("Monthly Log Change of Balance")
+    ax.set_xlabel("Log change (%)")
     ax.set_ylabel("Density")
-    ax.legend()
+    ax.legend(loc = "upper right")
 
-    # Panel 4: Drawdown
-    ax = axes[1, 1]
-    ax.plot(
-        dd_monthly["drawdown"].index,
-        dd_monthly["drawdown"].values * 100,
-        color = "#2563EB",
-        linewidth = 1.5,
-        label = "Deposit balance (Monthly %Changed)"
-    )
-    ax.plot(
-        dd_yearly["drawdown"].index,
-        dd_yearly["drawdown"].values * 100,
-        color = "#DC2626",
-        linewidth = 1.0,
-        linestyle = "--",
-        label = "Deposit balance (Yearly %Changed)"
-    )
+    # Panel 3: Backtest
+    ax = axes[2]
+    change = backtest["change"] * 100
+    ax.plot(change.index, change, color = "#2563EB", linewidth = 1.5, label = f"Observed {var_result['horizon']}-month change")
     ax.axhline(
-        dd_monthly["worst_drawdown"] * 100,
-        color = "#2563EB",
-        linewidth = 0.8,
-        linestyle = ":",
-        label = f"Worst monthly: {dd_monthly['worst_drawdown']:.2%}"
+        var_result["shock"] * 100, color = "#DC2626", linestyle = "--", linewidth = 1.5,
+        label = f"VaR {var_result['confidence']:.0%} ({var_result['shock']:.1%})"
     )
-    ax.axhline(0, color = "grey", linewidth = 0.6)
-    ax.set_title("Drawdown Analysis")
-    ax.set_ylabel("Drawdown (%)")
-    ax.legend()
+    ax.axhline(0, color = "#94A3B8", linewidth = 0.8)
+    ax.scatter(
+        [backtest["worst_date"]], [backtest["worst_change"] * 100], color = "#1E293B", zorder = 5,
+        label = f"Worst observed ({backtest['worst_change']:.1%})"
+    )
+    ax.set_title(f"Backtest: {var_result['horizon']}-Month Balance Change")
+    ax.set_ylabel("Change (%)")
+    ax.legend(loc = "upper right")
     ax.xaxis.set_major_formatter(fmt)
     ax.xaxis.set_major_locator(loc)
 
     plt.tight_layout()
-    
+
     return plt.show()
 
 # Plot all analysis for deposit rate model
 def plot_deposit_rate_results(
     deposit_rate: pd.Series,
     market_rate: pd.Series,
-    linear_result: dict,
-    threshold_result: dict,
-    jvd_result: dict
+    model: dict
 ) -> None:
 
     """
-    Visualise deposit rate model results across four panels.
+    Visualise asymmetric threshold deposit rate model results across four panels.
 
     Description:
-        Panel 1 — Linear model: actual deposit rate, market rate, and OLS fitted line.
-        Panel 2 — Threshold model: actual vs fitted deposit rate with asymmetric dynamics.
-        Panel 3 — JVD: actual vs fitted changes in deposit rate.
-        Panel 4 — JVD level reconstruction: actual deposit rate vs JVD-implied level.
+        Panel 1 — Rates and equilibrium: market rate, deposit rate and the long-run equilibrium beta * r - g.
+        Panel 2 — Fit: actual vs one-step fitted deposit rate, months in the "up" regime shaded.
+        Panel 3 — Monthly changes: actual vs fitted change in deposit rate.
+        Panel 4 — Adjustment speed: share of a gap still open after each month, rate rise vs rate cut.
 
     Args:
-        deposit_rate (pd.Series)    : Actual client deposit rate series.
-        market_rate (pd.Series)     : Market rate series.
-        linear_result (dict)        : Output from deposit_rate_linear().
-        threshold_result (dict)     : Output from deposit_rate_threshold().
-        jvd_result (dict)           : Output from deposit_rate_jvd().
+        deposit_rate (pd.Series)    : Client deposit rate indexed by date.
+        market_rate (pd.Series)     : Market rate indexed by date.
+        model (dict)                : Output from fit_threshold_model().
 
     Returns:
         Figure: Showing figure from matplotlib.
     """
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    fig.suptitle("Deposit Rate Models — Results", fontsize = 14, fontweight = "bold")
+    fig, axes = plt.subplots(2, 2, figsize = (14, 10))
+    fig.suptitle("Deposit Rate Model (Asymmetric Threshold)", fontsize = 14, fontweight = "bold")
 
     fmt = mdates.DateFormatter("%Y")
     loc = mdates.YearLocator(2)
 
-    # Panel 1: Linear model
+    # Panel 1: Rates and equilibrium
     ax = axes[0, 0]
+    ax.plot(market_rate.index, market_rate * 100, color = "#2563EB", linewidth = 1.5, label = "Market rate")
+    ax.plot(deposit_rate.index, deposit_rate * 100, color = "#16A34A", linewidth = 1.5, label = "Deposit rate")
     ax.plot(
-        market_rate.index, market_rate.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Market rate"
+        model["equilibrium"].index, model["equilibrium"] * 100, color = "#DC2626",
+        linewidth = 1.2, linestyle = "--", label = f"Equilibrium ({model['beta']:.3f} x r - {model['g']:.4f})"
     )
-    ax.plot(
-        deposit_rate.index, deposit_rate.values * 100,
-        color = "#16A34A", linewidth = 1.5, label = "Deposit rate"
-    )
-    ax.plot(
-        linear_result["fitted"].index,
-        linear_result["fitted"].values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--",
-        label = f"Deposit rate (Fitted)"
-    )
-    ax.set_title(
-        f"Beta Regression | Beta: {linear_result['beta']:.4f}"
-    )
+    ax.set_title("Market Rate, Deposit Rate and Equilibrium")
     ax.set_ylabel("Rate (%)")
-    ax.legend()
+    ax.legend(loc = "center right", bbox_to_anchor = (1.0, 0.33))
     ax.xaxis.set_major_formatter(fmt)
     ax.xaxis.set_major_locator(loc)
 
-    # Panel 2: Threshold model
+    # Panel 2: Fit with regime shading
     ax = axes[0, 1]
+    up = model["regime"] == "up"
+    ax.fill_between(
+        up.index, 0, 1, where = up.values, transform = ax.get_xaxis_transform(),
+        color = "#F59E0B", alpha = 0.12, step = "mid", label = "Up regime (below equilibrium)"
+    )
+    ax.plot(deposit_rate.index, deposit_rate * 100, color = "#16A34A", linewidth = 1.5, label = "Actual")
     ax.plot(
-        deposit_rate.index, deposit_rate.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Deposit rate"
+        model["fitted"].index, model["fitted"] * 100, color = "#DC2626",
+        linewidth = 1.2, linestyle = "--", label = "Fitted (one-step)"
     )
-    ax.plot(
-        threshold_result["fitted"].index,
-        threshold_result["fitted"].values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Deposit rate (Fitted)"
-    )
-    lam_up = threshold_result["lambda_up"]
-    lam_down = threshold_result["lambda_down"]
-    ax.set_title(
-        f"Threshold Model | λ+: {lam_up:.4f} | λ-: {lam_down:.4f}"
-    )
+    ax.set_title(f"Deposit Rate: Actual vs Fitted | RMSE: {model['rmse'] * 10000:.1f} bps")
     ax.set_ylabel("Rate (%)")
-    ax.legend()
+    ax.legend(loc = "upper right")
     ax.xaxis.set_major_formatter(fmt)
     ax.xaxis.set_major_locator(loc)
 
-    # Panel 3: JVD changes
+    # Panel 3: Monthly changes
     ax = axes[1, 0]
-    delta_d = deposit_rate.diff().dropna()
-    ax.plot(
-        delta_d.index, delta_d.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Deposit rate (Changed)"
-    )
-    ax.plot(
-        jvd_result["fitted"].index,
-        jvd_result["fitted"].values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Deposit rate (Changed - Fitted)"
-    )
-    ax.axhline(0, color = "grey", linewidth = 0.6)
-    ax.set_title(
-        f"JVD Model | β2: {jvd_result['beta_2']:.4f}"
-    )
-    ax.set_ylabel("Rate changed (%)")
-    ax.legend()
+    actual_change = deposit_rate.diff().dropna() * 10000
+    fitted_change = (model["fitted"] - deposit_rate.shift(1).loc[model["fitted"].index]) * 10000
+    ax.plot(actual_change.index, actual_change, color = "#16A34A", linewidth = 1.2, label = "Actual")
+    ax.plot(fitted_change.index, fitted_change, color = "#DC2626", linewidth = 1.2, linestyle = "--", label = "Fitted")
+    ax.axhline(0, color = "#94A3B8", linewidth = 0.8)
+    ax.set_title(f"Monthly Change in Deposit Rate | R-Square: {model['r2']:.1%}")
+    ax.set_ylabel("Change (bps)")
+    ax.legend(loc = "upper right")
     ax.xaxis.set_major_formatter(fmt)
     ax.xaxis.set_major_locator(loc)
 
-    # Panel 4: JVD level reconstruction
+    # Panel 4: Adjustment speed
     ax = axes[1, 1]
-    ax.plot(
-        deposit_rate.index, deposit_rate.values * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Deposit rate"
-    )
-    ax.plot(
-        jvd_result["fitted_level"].index,
-        jvd_result["fitted_level"].values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Deposit rate (Fitted)"
-    )
-    ax.set_title("JVD Prediction")
-    ax.set_ylabel("Rate (%)")
-    ax.legend()
-    ax.xaxis.set_major_formatter(fmt)
-    ax.xaxis.set_major_locator(loc)
+    months = np.arange(0, 13)
+    for lam, half_life, color, label in [
+        (model["lambda_up"], model["half_life_up"], "#F59E0B", "Rate rise"),
+        (model["lambda_down"], model["half_life_down"], "#2563EB", "Rate cut")
+    ]:
+        ax.plot(
+            months, (1 - lam) ** months * 100, color = color, linewidth = 2.0, marker = "o", markersize = 4,
+            label = f"{label}: lambda = {lam:.3f}, half-life = {half_life:.1f}m"
+        )
+    ax.axhline(50, color = "#94A3B8", linestyle = ":", linewidth = 1.0)
+    ax.set_title("Gap Still Open After Each Month")
+    ax.set_xlabel("Months after the market rate move")
+    ax.set_ylabel("Remaining gap (%)")
+    ax.legend(loc = "upper right")
 
     plt.tight_layout()
 

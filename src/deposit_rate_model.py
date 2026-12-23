@@ -1,259 +1,154 @@
-
 import numpy as np
 import pandas as pd
-import warnings
 
 from scipy import stats
-from scipy.optimize import minimize
+from scipy.optimize import least_squares
 
-warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
-
-# Beta regression
-def deposit_rate_linear(
-    deposit_rate: pd.Series,
-    market_rate: pd.Series
-) -> dict:
+# One-step prediction of the threshold model
+def threshold_one_step(
+    params: np.ndarray,
+    deposit_rate: np.ndarray,
+    market_rate: np.ndarray
+) -> np.ndarray:
 
     """
-    Estimate deposit rate pass-through using linear OLS regression.
+    One-step-ahead prediction of the asymmetric threshold deposit rate model.
 
     Description:
-        Regresses client deposit rates on market rates (level-based model):
-            d_t = alpha + beta * r_t + eps_t
-
-        The beta coefficient measures the long-run pass-through of market rate
-        changes to deposit rates. For IRRBB purposes:
-        - beta fraction of deposits reprices immediately (overnight bucket).
-        - (1 - beta) fraction is behaviourally sticky (longer bucket).
-
-        For example, beta = 0.25 implies that a 100bps (1%) rise in market rates
-        results in only a 25bps (0.25%) rise in deposit rates. From a behavioural
-        perspective, 25% of deposits are treated as rate-sensitive.
+        The bank moves its deposit rate a fraction lambda of the way toward the
+        long-run equilibrium every month:
+            d*_t = beta * r_t - g
+            gap_t = d*_t - d_{t-1}
+            d_t = d_{t-1} + lambda_t * gap_t
+        where lambda_t = lambda_up if gap_t > 0 (market rates above equilibrium,
+        bank should raise) and lambda_down if gap_t < 0 (bank should cut).
 
     Args:
-        deposit_rate (pd.Series)    : Client deposit rate series (decimal).
-        market_rate (pd.Series)     : Market / risk-free rate series (decimal).
+        params (np.ndarray)         : Parameters [beta, g, lambda_up, lambda_down].
+        deposit_rate (np.ndarray)   : Observed deposit rate series.
+        market_rate (np.ndarray)    : Market rate series.
 
     Returns:
-        dict: {
-            "alpha"       : float  — intercept,
-            "beta"        : float  — pass-through coefficient,
-            "r2"          : float  — R-squared,
-            "tstat_beta"  : float  — t-statistic of beta,
-            "pvalue_beta" : float  — p-value of beta,
-            "fitted"      : Series — fitted deposit rates,
-            "residuals"   : Series — OLS residuals
-        }
+        np.ndarray: Predicted deposit rate for t = 1, ..., n - 1.
     """
 
-    combined = pd.concat([deposit_rate, market_rate], axis = 1).dropna()
-    y = combined.iloc[:, 0].values
-    x = combined.iloc[:, 1].values
-    n = len(y)
+    beta, g, lambda_up, lambda_down = params
+    d_prev = deposit_rate[:-1]
+    gap = beta * market_rate[1:] - g - d_prev
+    lam = np.where(gap > 0, lambda_up, lambda_down)
 
-    X = np.column_stack([np.ones(n), x])
-    beta = np.linalg.lstsq(X, y, rcond = None)[0]
-    fitted = X @ beta
-    residuals = y - fitted
+    return d_prev + lam * gap
 
-    sse = np.sum(residuals ** 2)
-    sst = np.sum((y - y.mean()) ** 2)
-    r2 = 1 - sse / sst
-
-    sigma2 = sse / (n - 2)
-    se = np.sqrt(sigma2 * np.linalg.inv(X.T @ X).diagonal())
-    tstat = beta / se
-    pvalue = 2 * (1 - stats.t.cdf(np.abs(tstat), df = n - 2))
-
-    return {
-        "alpha": float(beta[0]),
-        "beta": float(beta[1]),
-        "r2": r2,
-        "tstat_beta": float(tstat[1]),
-        "pvalue_beta": float(pvalue[1]),
-        "fitted": pd.Series(fitted, index = combined.index, name = "fitted"),
-        "residuals": pd.Series(residuals, index = combined.index, name = "residuals")
-    }
-
-# Threshold model
-def deposit_rate_threshold(
+# Threshold model estimation
+def fit_threshold_model(
     deposit_rate: pd.Series,
     market_rate: pd.Series,
-    beta_ols: float,
-    init_params: list = None
+    initial: list = None
 ) -> dict:
 
     """
-    Estimate asymmetric deposit rate adjustment using a threshold model.
+    Jointly estimate the asymmetric threshold (partial adjustment) deposit rate model.
 
     Description:
-        Captures the empirical observation that banks adjust deposit rates
-        asymmetrically — raising rates slowly and cutting them quickly.
+        All four parameters are estimated together by non-linear least squares
+        on the one-step-ahead prediction error:
+            d_t = d_{t-1} + lambda_t * (beta * r_t - g - d_{t-1}) + e_t
+        - beta        : long-run pass-through of market rates to the deposit rate
+        - g           : bank spread retained in equilibrium
+        - lambda_up   : monthly adjustment speed when the deposit rate is below equilibrium
+        - lambda_down : monthly adjustment speed when the deposit rate is above equilibrium
 
-        Model equations:
-            d_eq_t = beta * r_t - g                      (equilibrium rate)
-            I_t    = 1 if d_eq_t > d_{t-1} else 0        (indicator: rates need to rise)
-            d_t    = d_{t-1} + (lambda+ * I_t + lambda- * (1 - I_t)) * (d_eq_t - d_{t-1}) + eps_t
+        Estimating beta jointly with the adjustment speeds avoids the downward
+        bias of a static levels regression d_t = alpha + beta * r_t, which
+        ignores that the deposit rate only catches up with the market gradually.
 
-        Parameters estimated via minimising sum of squared residuals:
-            theta = [b, g, lambda+, lambda-]
-
-        Constraints:
-            g >= 0         : non-negative spread
-            0 < lambda+ < 1: upward adjustment speed
-            0 < lambda- < 1: downward adjustment speed
+        Standard errors come from the Jacobian at the optimum,
+            Cov = s^2 * (J'J)^-1,   s^2 = SSE / (n - k)
+        The asymmetry is tested with a Wald test of lambda_up = lambda_down.
+        The half-life of a gap is ln(0.5) / ln(1 - lambda) months.
 
     Args:
-        deposit_rate (pd.Series)    : Client deposit rate series (decimal).
-        market_rate (pd.Series)     : Market / risk-free rate series (decimal).
-        beta_ols (float)            : Beta estimated from OLS Model (Beta regression).
-        init_params  (list)         : Initial parameter guess [g, lambda+, lambda-]. Default is [0.005, 0.15, 0.45].
+        deposit_rate (pd.Series)    : Client deposit rate indexed by date.
+        market_rate (pd.Series)     : Market rate indexed by date.
+        initial (list)              : Starting values [beta, g, lambda_up, lambda_down] (Default: [0.2, 0.0, 0.2, 0.2]).
 
     Returns:
         dict: {
-            "b"          : float  — long-run pass-through,
-            "g"          : float  — bank spread (margin retained),
-            "lambda_up"  : float  — upward adjustment speed,
-            "lambda_down": float  — downward adjustment speed,
-            "fitted"     : Series — fitted deposit rates,
-            "residuals"  : Series — model residuals,
-            "sse"        : float  — sum of squared errors,
-            "converged"  : bool   — optimisation convergence status
+            "beta"             : float  — long-run pass-through,
+            "g"                : float  — equilibrium bank spread,
+            "lambda_up"        : float  — adjustment speed below equilibrium,
+            "lambda_down"      : float  — adjustment speed above equilibrium,
+            "summary"          : DataFrame — estimate, std_error, t_stat, p_value per parameter,
+            "half_life_up"     : float  — half-life of a gap in months (rate rise),
+            "half_life_down"   : float  — half-life of a gap in months (rate cut),
+            "wald_stat"        : float  — Wald statistic for lambda_up = lambda_down,
+            "wald_pvalue"      : float  — p-value of the Wald test,
+            "rmse"             : float  — root mean squared one-step error,
+            "r2"               : float  — R-squared of monthly deposit rate changes,
+            "fitted"           : Series — one-step-ahead fitted deposit rate,
+            "equilibrium"      : Series — long-run equilibrium beta * r_t - g,
+            "regime"           : Series — "up" or "down" adjustment regime per month
         }
     """
 
-    if init_params is None:
-        init_params = [0.005, 0.15, 0.45]
+    d = deposit_rate.values
+    r = market_rate.values
+    x0 = np.array(initial if initial is not None else [0.2, 0.0, 0.2, 0.2])
 
-    combined = pd.concat([deposit_rate, market_rate], axis = 1).dropna()
-    d = combined.iloc[:, 0].values
-    r = combined.iloc[:, 1].values
-    n = len(d)
-
-    def simulate_threshold(params):
-        g, lam_up, lam_down = params
-        b = beta_ols
-        d_hat = np.empty(n)
-        d_hat[0] = d[0]
-        for t in range(1, n):
-            d_eq = b * r[t] - g
-            gap = d_eq - d_hat[t - 1]
-            lam = lam_up if gap > 0 else lam_down
-            d_hat[t] = d_hat[t - 1] + lam * gap
-            d_hat[t] = max(d_hat[t], 0)
-        return d_hat
-
-    def objective(params):
-        d_hat = simulate_threshold(params)
-        return np.sum((d - d_hat) ** 2)
-
-    bounds = [(0.0, 0.05), (0.01, 0.99), (0.01, 0.99)]
-    result = minimize(
-        objective,
-        x0 = init_params,
-        bounds = bounds,
-        method = "L-BFGS-B"
+    res = least_squares(
+        fun = lambda p: d[1:] - threshold_one_step(p, d, r),
+        x0 = x0,
+        bounds = ([0.0, -0.05, 0.01, 0.01], [1.0, 0.05, 1.0, 1.0])
     )
+    params = res.x
+    resid = res.fun
 
-    g_hat, lam_up_hat, lam_down_hat = result.x
-    fitted = simulate_threshold(result.x)
-    residuals = d - fitted
+    # Standard errors from the Jacobian
+    n, k = len(resid), len(params)
+    s2 = np.sum(resid ** 2) / (n - k)
+    cov = s2 * np.linalg.inv(res.jac.T @ res.jac)
+    se = np.sqrt(np.diag(cov))
+    tstat = params / se
+    pvalue = 2 * (1 - stats.t.cdf(np.abs(tstat), df = n - k))
 
-    return {
-        "beta": float(beta_ols),
-        "g": float(g_hat),
-        "lambda_up": float(lam_up_hat),
-        "lambda_down": float(lam_down_hat),
-        "fitted": pd.Series(fitted, index = combined.index, name = "fitted"),
-        "residuals": pd.Series(residuals, index = combined.index, name = "residuals"),
-        "sse": float(result.fun),
-        "converged": bool(result.success)
-    }
+    # Wald test of symmetric adjustment
+    diff = params[2] - params[3]
+    var_diff = cov[2, 2] + cov[3, 3] - 2 * cov[2, 3]
+    wald_stat = float(diff ** 2 / var_diff)
+    wald_pvalue = float(1 - stats.chi2.cdf(wald_stat, df = 1))
 
-# Jarrow-Van Deventer model
-def deposit_rate_jvd(
-    deposit_rate: pd.Series,
-    market_rate: pd.Series
-) -> dict:
+    beta, g, lambda_up, lambda_down = params
+    idx = deposit_rate.index[1:]
+    fitted = pd.Series(threshold_one_step(params, d, r), index = idx)
+    gap = beta * r[1:] - g - d[:-1]
 
-    """
-    Estimate deposit rate dynamics using the Jarrow-Van Deventer (JVD) framework.
+    dd = np.diff(d)
+    r2 = 1 - np.sum(resid ** 2) / np.sum((dd - dd.mean()) ** 2)
 
-    Description:
-        Unlike level-based models, JVD models changes in deposit rates as a
-        function of changes in market rates and a time trend:
-
-            Delta_d_t = beta_0 + beta_1 * t + beta_2 * Delta_r_t + eps_t
-
-        where:
-            - beta_0 : Autonomous drift in deposit rates
-            - beta_1 : Secular time trend (e.g., structural repricing over time)
-            - beta_2 : Immediate pass-through intensity (rate adjustment when bank reprices)
-
-        JVD incorporates stickiness naturally since banks may not reprice every
-        period, so the model fits changes only when they occur. This makes it
-        more suitable for NII forecasting than for direct IRRBB bucketing,
-        where the level-based beta is preferred.
-
-    Args:
-        deposit_rate (pd.Series) : Client deposit rate series (decimal).
-        market_rate (pd.Series)  : Market / risk-free rate series (decimal).
-
-    Returns:
-        dict: {
-            "beta_0"      : float  — intercept (autonomous drift),
-            "beta_1"      : float  — time trend coefficient,
-            "beta_2"      : float  — change pass-through coefficient,
-            "r2"          : float  — R-squared on change regression,
-            "tstat"       : Series — t-statistics for all coefficients,
-            "pvalue"      : Series — p-values for all coefficients,
-            "fitted"      : Series — fitted changes in deposit rate,
-            "fitted_level": Series — reconstructed deposit rate level,
-            "residuals"   : Series — residuals on change regression
-        }
-    """
-
-    delta_d = deposit_rate.diff().dropna()
-    delta_r = market_rate.diff().dropna()
-
-    combined = pd.concat([delta_d, delta_r], axis = 1).dropna()
-    combined.columns = ["delta_d", "delta_r"]
-    n = len(combined)
-    t = np.arange(n)
-
-    y = combined["delta_d"].values
-    X = np.column_stack([np.ones(n), t, combined["delta_r"].values])
-
-    beta = np.linalg.lstsq(X, y, rcond = None)[0]
-    fitted_changes = X @ beta
-    residuals = y - fitted_changes
-
-    sse = np.sum(residuals ** 2)
-    sst = np.sum((y - y.mean()) ** 2)
-    r2 = 1 - sse / sst
-
-    sigma2 = sse / (n - 3)
-    se = np.sqrt(sigma2 * np.linalg.inv(X.T @ X).diagonal())
-    tstat = beta / se
-    pvalue = 2 * (1 - stats.t.cdf(np.abs(tstat), df = n - 3))
-
-    col_names = ["beta_0", "beta_1", "beta_2"]
-
-    fitted_level = deposit_rate.iloc[0] + np.concatenate([[0], np.cumsum(fitted_changes)])
-    fitted_level = pd.Series(
-        fitted_level[:len(deposit_rate)],
-        index = deposit_rate.index,
-        name = "fitted_level"
+    names = ["beta", "g", "lambda_up", "lambda_down"]
+    summary = pd.DataFrame(
+        {
+            "estimate": params,
+            "std_error": se,
+            "t_stat": tstat,
+            "p_value": pvalue
+        },
+        index = names
     )
 
     return {
-        "beta_0": float(beta[0]),
-        "beta_1": float(beta[1]),
-        "beta_2": float(beta[2]),
-        "r2": r2,
-        "tstat": pd.Series(tstat, index = col_names, name = "t_stat"),
-        "pvalue": pd.Series(pvalue, index = col_names, name = "p_value"),
-        "fitted": pd.Series(fitted_changes, index = combined.index, name = "fitted_changes"),
-        "fitted_level": fitted_level,
-        "residuals": pd.Series(residuals, index = combined.index, name = "residuals")
+        "beta": float(beta),
+        "g": float(g),
+        "lambda_up": float(lambda_up),
+        "lambda_down": float(lambda_down),
+        "summary": summary,
+        "half_life_up": float(np.log(0.5) / np.log(1 - lambda_up)),
+        "half_life_down": float(np.log(0.5) / np.log(1 - lambda_down)),
+        "wald_stat": wald_stat,
+        "wald_pvalue": wald_pvalue,
+        "rmse": float(np.sqrt(np.mean(resid ** 2))),
+        "r2": float(r2),
+        "fitted": fitted,
+        "equilibrium": pd.Series(beta * market_rate.values - g, index = deposit_rate.index),
+        "regime": pd.Series(np.where(gap > 0, "up", "down"), index = idx)
     }
