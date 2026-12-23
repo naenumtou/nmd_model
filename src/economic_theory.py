@@ -3,6 +3,8 @@ import numpy as np
 import pandas as pd
 import warnings
 
+from scipy import stats
+
 warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
 
 # Calibration
@@ -44,9 +46,10 @@ def calibrate_all(
         dict: {
             "rate"    : dict — {mu, phi, sigma_r, r0},
             "deposit" : dict — {beta, g, lambda_up, lambda_down, sigma_d, d0},
-            "volume"  : dict — {phi, lam, theta, s_q1, s_q4, sigma_v, D0, start_month},
+            "volume"  : dict — {phi, lam, theta, s_q1, s_q4, sigma_v, D0, last_month},
             "cds"     : dict — {eta, rho, sigma_c, cds0},
-            "chol"    : np.ndarray — lower Cholesky factor (4x4)
+            "chol"    : np.ndarray — lower Cholesky factor of the residual correlations (4x4),
+            "volume_summary" : DataFrame — estimate, std_error, t_stat, p_value of the volume equation
         }
     """
 
@@ -84,6 +87,20 @@ def calibrate_all(
     bv = np.linalg.lstsq(Xv, dlogD, rcond = None)[0]
     eps_v = dlogD - Xv @ bv
 
+    # Standard errors of the volume equation
+    dof = len(dlogD) - Xv.shape[1]
+    se_v = np.sqrt(np.diag(np.linalg.inv(Xv.T @ Xv)) * np.sum(eps_v ** 2) / dof)
+    t_v = bv / se_v
+    volume_summary = pd.DataFrame(
+        {
+            "estimate": bv,
+            "std_error": se_v,
+            "t_stat": t_v,
+            "p_value": 2 * (1 - stats.t.cdf(np.abs(t_v), df = dof))
+        },
+        index = ["phi", "lambda", "theta", "s_q1", "s_q4"]
+    )
+
     # CDS log AR(1)
     lc = np.log(cds)
     dlc = np.diff(lc)
@@ -105,13 +122,14 @@ def calibrate_all(
             "phi": float(bv[0]), "lam": float(bv[1]), "theta": float(bv[2]),
             "s_q1": float(bv[3]), "s_q4": float(bv[4]),
             "sigma_v": float(np.std(eps_v)), "D0": float(D[-1]),
-            "start_month": int(month[-1] % 12 + 1)
+            "last_month": int(month[-1])
         },
         "cds": {
             "eta": float(bc[0]), "rho": float(-bc[1]),
             "sigma_c": float(np.std(eps_c)), "cds0": float(cds[-1])
         },
-        "chol": chol
+        "chol": chol,
+        "volume_summary": volume_summary
     }
 
 # Simulation
@@ -135,7 +153,9 @@ def simulate_paths(
 
         The rate shock moves both the starting rate and the long-run mean, so
         it is a persistent parallel shift rather than a jump that mean-reverts away.
-        Correlated shocks: e = chol @ (sigma * z),  z ~ N(0, I_4).
+        Correlated shocks: e = sigma * (chol @ z),  z ~ N(0, I_4), so each driver
+        keeps its own volatility and the correlations match the calibration.
+        Step 0 is the last observed month; step t is t calendar months later.
 
     Args:
         params (dict)       : Output from calibrate_all().
@@ -163,7 +183,7 @@ def simulate_paths(
     sigma = np.array([rp_["sigma_r"], dp_["sigma_d"], vp_["sigma_v"], cp_["sigma_c"]])
 
     # Calendar month of each simulated step for the seasonal effect
-    cal_month = (vp_["start_month"] - 1 + np.arange(n_months)) % 12 + 1
+    cal_month = (vp_["last_month"] - 1 + np.arange(n_months)) % 12 + 1
     seasonal = np.where(cal_month <= 3, vp_["s_q1"], np.where(cal_month >= 10, vp_["s_q4"], 0.0))
     mu_r = rp_["mu"] + rate_shock
 
@@ -174,7 +194,7 @@ def simulate_paths(
 
     for p in range(n_paths):
         z = rng.standard_normal((4, n_months))
-        eps = (chol @ (sigma[:, None] * z)).T
+        eps = (sigma[:, None] * (chol @ z)).T
 
         r_p = np.empty(n_months)
         d_p = np.empty(n_months)
@@ -222,16 +242,15 @@ def compute_eve(
     Compute Economic Value of NMD benefits from simulated paths.
 
     Description:
-        Cash flow uses spread-minus-shock to isolate NMD benefit:
-            CF_t = D_t x ((r_t - shock) - d_t) / 12
+        The monthly benefit is the spread between the market rate earned on the
+        funds and the rate paid to depositors:
+            CF_t = D_t * (r_t - d_t) / 12
         Rates are annual and the cash flow is monthly, hence the division by 12.
-
-        Stripping shock from r ensures CF measures sensitivity of NMD value
-        to rate change, not windfall from higher rate level. This is consistent
-        with IRRBB EVE sensitivity concept under BCBS 368.
+        Under a rate shock r_t moves by the full shock while d_t follows only
+        through the pass-through beta, so the spread itself responds to the shock.
 
         Two discount methods are supported:
-        - fixed : flat curve at starting rate of the scenario (IRRBB standard)
+        - fixed : flat curve at starting rate of the scenario (Default)
                   discount_t = (1 + r0/12)^t
         - path  : path-specific cumulative product
                   discount_t = prod(1 + r_s/12) for s=1..t
@@ -253,10 +272,9 @@ def compute_eve(
     r = paths["r"]
     d = paths["d"]
     D = paths["D"]
-    shock = paths["rate_shock"]
 
-    # CF: Strip shock from r to measure NMD sensitivity not rate level
-    cf = D * ((r - shock) - d) / 12
+    # Monthly spread income
+    cf = D * (r - d) / 12
 
     # Discount
     if discount_method == "fixed":

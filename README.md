@@ -40,7 +40,6 @@ Synthetic Data → Behavioral Models → Rate Models → Valuation → Hedging �
 ```
 nmd_model/
 ├── model/                                        #Trainned model and parameters (pkl.)
-│   ├── hazard_rate.pkl
 │   ├── survival_model.pkl
 │   ├── stable_model.pkl
 │   ├── threshold_model.pkl
@@ -92,11 +91,11 @@ Each notebook exports key outputs via `pickle` for downstream use. The diagram b
 
 ```
 NB01: Data Generation
-  └─► nmd_data.parquet, nmd_cohort.parquet
+  └─► nmd_data.parquet ───────────────────────────────────────► All
+  └─► nmd_cohort.parquet ─────────────────────────────────────► NB02, NB05
         │
         ├─► NB02: Survival Decay
-        │     └─► hazard_rate.pkl (hazard by months on book) ───► NB05
-        │     └─► survival_model.pkl (long-run hazard 0.56%) ───► NB05
+        │     └─► survival_model.pkl (hazard by months on book) ► NB05
         │
         ├─► NB03: Stable/Non-Stable
         │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB08
@@ -105,14 +104,14 @@ NB01: Data Generation
         │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06, NB08
         │
         ├─► NB05: Deposit Decay
-        │     └─► core_balance=3,025 MB, WAL=3.63Y ───────────► NB07, NB10
+        │     └─► core_balance=3,025 MB, WAL=4.18Y ───────────► NB07, NB10
         │     └─► IRRBB repricing buckets ─────────────────────► NB10
         │
         ├─► NB06: Economic Theory (EVE)
-        │     └─► dynamics_model.pkl, EVE=919 MB, ΔEVE(+200bps)=−216 MB ► NB07, NB10
+        │     └─► dynamics_model.pkl, EVE=915 MB, ΔEVE(+200/−200bps)=+196/−259 MB ► NB07, NB10
         │
         ├─► NB07: NMD Floor
-        │     └─► Floor K=0%: 21 MB, K=d₀: 50 MB ──────────────► NB10
+        │     └─► Floor K=0%: 23 MB, K=d₀: 46 MB ──────────────► NB10
         │
         ├─► NB08: Structural Hedge
         │     └─► 5Y/5 tranches, NII=186 MB ────────────────────► NB09, NB10
@@ -199,7 +198,6 @@ Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff*
 | Survival at 1Y / 5Y / 10Y (stress) | 63.5% / 29.5% / 14.2% |
 
 **Output:**
-- `hazard_rate.pkl` — hazard by months on book at average conditions (1 to 120 months)
 - `survival_model.pkl` — fitted hazard model, base and stressed survival curves, long-run hazard
 
 <p align="center">
@@ -220,7 +218,7 @@ Monthly log changes of the balance are treated as independent normal draws (geom
 shock      = exp(12·μ + z₀.₀₁·σ·√12) − 1
 stable_pct = 1 + shock
 ```
-- A 12-month horizon matches the one-year view of liquidity and repricing risk and captures seasonal outflows that a one-month view misses.
+- A 12-month horizon matches the one-year view of liquidity and repricing risk and captures outflows that build up over several months, which a one-month view misses.
 - The √12 scaling needs monthly changes to be serially uncorrelated (lag-1 autocorrelation = 0.07).
 - Backtest: the shock is compared with every observed 12-month balance change.
 
@@ -300,43 +298,53 @@ Core Balance = Total Balance × stable_pct × (1 − β)
 - `(1 − β)`: Repricing stickiness, the share whose rate does not follow the market (NB04)
 
 #### 5.1 Runoff Profile
-- Months 1–24: hazard by months on book from the survival decay model (NB02)
-- Months 25–60: seed rate = long-run hazard of seasoned balances measured from the cohort data, **0.56% per month**
-- The balance still on book after 60 months is slotted at 5 years, keeping the average maturity within the 5-year BCBS 368 cap for core retail NMD
+The portfolio today is a mix of young and seasoned accounts (average age 66 months), so each age group continues along the NB02 hazard curve from its own age. An account that is 60 months old next runs off at the hazard of month 61, not month 1:
+```
+S(t) = Σₐ Bₐ · Πₖ₌₁..ₜ (1 − h(a + k)) / Σₐ Bₐ
+```
+- `Bₐ`: balance at age `a` in the latest month of the cohort panel; the core deposit is assumed to have the same age mix as the panel
+- `h`: hazard by months on book at average macro conditions
+- The balance still on book after 60 months is slotted at 5 years, so the average maturity cannot exceed the 5-year BCBS 368 cap for retail transactional deposits
 ```
 WAL = Σ (t/12)·CF_t + 5 × Residual₆₀
 ```
 
 | Item | Value |
 |---|---|
-| Survival at 1 year | 81.1% |
-| Residual at 5 years (slotted at 5Y) | 58.9% |
-| Weighted Average Life | **3.63 years** |
+| Survival at 1 year | 92.1% |
+| Residual at 5 years (slotted at 5Y) | 69.8% |
+| Weighted Average Life | **4.18 years** |
 
 <p align="center">
 <img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_runoff_profile.png" />
 </p>
 
 #### 5.2 Static Replicating Portfolio
+Each tenor is a rolling book: every month the oldest slice matures and is reinvested, so the book earns the average of the yields over its tenor rather than the current market yield.
 ```
-Minimise  std(X·w − deposit_rate)
-s.t.      Σwᵢ = 1,  WAL ≤ 5Y,  0 ≤ wᵢ ≤ 50%
-Margin  = mean(X·w − deposit_rate)
+ȳᵢ(t)   = average of the last 12·Tᵢ monthly yields of tenor i
+Minimise  std(Ȳ·w − deposit_rate)
+s.t.      Σwᵢ = 1,  average tenor ≤ 5Y,  0 ≤ wᵢ ≤ 50%
+Margin  = mean(Ȳ·w − deposit_rate)
 ```
 The standard deviation does not depend on a constant, so the margin is computed after optimisation rather than estimated.
 
 | Item | Value |
 |---|---|
-| Weights | 6M 25.2%, 1Y 24.8%, 3Y 50.0% |
-| Average tenor | 1.87 years |
-| Margin | 3.24% |
-| Tracking error | 0.42% |
+| Weights | 3M 25.2%, 6M 8.7%, 1Y 16.1%, 5Y 50.0% |
+| Average tenor | 2.77 years |
+| Margin | 3.28% |
+| Tracking error | 0.16% (deposit rate std: 0.16%) |
+| Correlation with deposit rate | 0.77 |
+| Sample | 91 months (the 5Y book needs 60 months of history) |
+
+The portfolio follows the direction of the deposit rate, but its tracking error is as large as the volatility of the deposit rate itself. A fully invested portfolio passes on more of each market move than the deposit rate does (β ≈ 0.30), so the weights are an indication of the investment tenor, not a precise replication.
 
 <p align="center">
 <img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_replicating_portfolio.png" />
 </p>
 
-**Output:** `runoff_model.pkl` (profile, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
+**Output:** `runoff_model.pkl` (runoff profile, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
 
 ### 6. Economic Theory
 <p align="center">
@@ -345,16 +353,16 @@ The standard deviation does not depend on a constant, so the margin is computed 
 
 **Purpose:** Measure the present value of the bank's future NMD spread income, and quantify its sensitivity to interest rate shocks.
 
-**Cash Flow Definition:** The shock is *subtracted from r_t* to isolate the true NMD sensitivity, not the rate-level windfall. Without this, stressed EVE always exceeds base EVE and ΔEVE is always positive, which is economically meaningless. Rates are annual and cash flows monthly, hence the division by 12.
+**Cash Flow Definition:** The bank earns the market rate on the funds and pays the deposit rate to clients. Rates are annual and cash flows monthly, hence the division by 12.
 ```
-CF_t = D_t × ((r_t − shock) − d_t) / 12
+CF_t = D_t × (r_t − d_t) / 12
 ```
 **Four jointly simulated drivers (1,000 paths × 60 months), shocks correlated through the Cholesky factor of historical residuals:**
 | Driver | Model | Key Feature |
 |---|---|---|
 | `r_t` | AR(1) on levels | Mean reverts to μ = 4.84% (φ = 0.84); a shock moves both r₀ and μ, a persistent parallel shift |
 | `d_t` | Threshold model from NB04 | `d_t = d_{t−1} + λ_t·(β·r_t − g − d_{t−1})`, λ⁺ = 0.174 when rates rise, λ⁻ = 0.519 when they fall |
-| `D_t` | Log-linear balance | Falls when opportunity cost (r − d) rises (λ = −0.18) or CDS > 100 bps (θ = −1.5%), with Q1 outflow / Q4 inflow seasonality |
+| `D_t` | Log-linear balance | Falls when opportunity cost (r − d) rises (λ = −0.18, not significant: SE 0.26) or CDS > 100 bps (θ = −1.5%), with Q1 outflow / Q4 inflow seasonality |
 | `CDS_t` | Log AR(1) | Always positive, mean reverts |
 
 **EVE Calculation:**
@@ -365,10 +373,16 @@ EVE = mean(Σ CF_t / (1 + r₀/12)^t) over 1,000 paths
 **EVE Sensitivity Results:**
 | Scenario | EVE (MB) | P5 – P95 (MB) | ΔEVE (MB) |
 |---|---|---|---|
-| Base | 919 | 791 – 1,058 | — |
-| +200bps | 703 | 605 – 809 | −216 (−23.5%) |
+| Base | 915 | 787 – 1,051 | — |
+| +200bps | 1,111 | 972 – 1,254 | +196 (+21.4%) |
+| −200bps | 656 | 540 – 781 | −259 (−28.3%) |
 
-After a +200bps shift the deposit rate climbs toward its new equilibrium (≈ +60 bps = β × 200 bps) and the higher opportunity cost pulls balances out, so the spread income shrinks and the value of NMD benefits falls.
+Under a rate shock the market rate moves in full while the deposit rate follows only by the pass-through (β × 200 bps ≈ 60 bps). The spread widens when rates rise and narrows when they fall, so NMD is a natural hedge against rising rates and the bank is exposed to **falling** rates. Part of the gain from higher rates is given back because the wider spread pulls balances out.
+
+**Limitations:**
+- The spread assumes that the funds earn the current market rate. Funds locked into fixed-rate assets earn the higher rate only as those assets roll over (see Structural Hedge).
+- The volume response to the spread (λ) has a large standard error, so the balance path under stress is indicative.
+- EVE covers the whole balance including new business and stops at 60 months.
 
 <p align="center">
 <img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/06_economic_theory.png" />
@@ -392,14 +406,14 @@ where  d = (F_t − K) / (σ_n·√T)
 **Floor Valuation Results:**
 | Strike | Floor Value | Interpretation |
 |---|---|---|
-| K = 0% | 21 MB | Protection against negative rates |
-| K = d₀ = 0.73% | 43 MB | ATM floor, the protection against any rate cut |
+| K = 0% | 23 MB | Protection against negative rates |
+| K = d₀ = 0.73% | 46 MB | ATM floor, the protection against any rate cut |
 
 **Greeks (finite difference, scaled per bps) (K = 0%):**
 | Greek | Value | Interpretation |
 |---|---|---|
-| Delta | −0.22 MB/bps | Value falls 0.22 MB per 1bps rate rise |
-| Vega | +0.87 MB/bps | Value rises 0.87 MB per 1bps vol increase |
+| Delta | −0.24 MB/bps | Value falls 0.24 MB per 1bps rate rise |
+| Vega | +0.97 MB/bps | Value rises 0.97 MB per 1bps vol increase |
 
 <p align="center">
 <img width="690" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/7ff6135c-d968-4c02-8a1a-0fa6b8f641ce" />

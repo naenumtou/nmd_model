@@ -366,14 +366,14 @@ def plot_hist_runoff(
 ) -> None:
 
     """
-    Visualise historical runoff proflie.
+    Visualise the runoff profile of core deposits.
 
     Description:
         Panel 1 — Runoff profile: survival probability and monthly cash flows.
         Panel 2 — IRRBB buckets: balance distribution across repricing time buckets.
 
     Args:
-        profile (dict)                  : Output from optimize_seed_rate()['profile'].
+        profile (dict)                  : Output from build_runoff_profile().
         irrbb_buckets (pd.DataFrame)    : Output from build_irrbb_buckets().
 
     Returns:
@@ -382,8 +382,6 @@ def plot_hist_runoff(
 
     fig, axes = plt.subplots(2, 1, figsize = (7, 10))
     fig.suptitle("Runoff Profile of Core Deposits", fontsize = 14, fontweight = "bold")
-    fmt = mdates.DateFormatter("%Y")
-    loc = mdates.YearLocator(2)
 
     # Panel 1: Runoff profile
     ax = axes[0]
@@ -397,7 +395,6 @@ def plot_hist_runoff(
         months, profile["cash_flows"] * 100,
         color = "#DC2626", alpha = 0.5, label = "Monthly runoff (%)"
     )
-    ax.axvline(24, color = "grey", linewidth = 1.0, linestyle = "--", label = "End of hazard by age")
     ax.set_title(f"Runoff Profile | WAL: {profile['wal_years']:.2f} years")
     ax.set_xlabel("Month")
     ax.set_ylabel("Survival (%)")
@@ -479,9 +476,11 @@ def plot_replicate_port(
     )
     ax.plot(
         port_ret.index, port_ret.values * 100,
-        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Portfolio return"
+        color = "#DC2626", linewidth = 1.0, linestyle = "--", label = "Portfolio yield less margin"
     )
-    ax.set_title(f"Tracking Quality | TE = {rep_result['tracking_error']:.2%}")
+    ax.set_title(
+        f"Tracking Error: {rep_result['tracking_error']:.2%} | Deposit Rate Std: {rep_result['deposit_std']:.2%}"
+    )
     ax.set_ylabel("Rate (%)")
     ax.legend()
     ax.xaxis.set_major_formatter(fmt)
@@ -524,11 +523,8 @@ def plot_yield_curve(
 
 # Plot EVE
 def plot_economic_theory_results(
-    paths_base: dict,
-    paths_stressed: dict,
-    eve_base: dict,
-    eve_stressed: dict,
-    delta_eve: float,
+    paths: dict,
+    eve: dict,
     n_plot_paths: int = 50
 ) -> None:
 
@@ -536,87 +532,73 @@ def plot_economic_theory_results(
     Visualise economic theory model results across four panels.
 
     Description:
-        Panel 1 — Rate fan chart: base vs stressed simulated rate paths.
-        Panel 2 — Mean cash flow: base vs stressed D × (r − d) over time.
-        Panel 3 — PV distribution: histogram of path PVs for both scenarios.
-        Panel 4 — ΔEVE summary: bar chart comparing base, stressed, and delta.
+        Panel 1 — Rate fan chart: simulated rate paths per scenario.
+        Panel 2 — Mean cash flow: D x (r - d) / 12 over time per scenario.
+        Panel 3 — PV distribution: histogram of path PVs per scenario.
+        Panel 4 — Change in EVE of each shocked scenario against the base.
 
     Args:
-        paths_base (dict)       : Output from simulate_paths() under base.
-        paths_stressed (dict)   : Output from simulate_paths() under stress.
-        eve_base (dict)         : Output from compute_eve() under base.
-        eve_stressed (dict)     : Output from compute_eve() under stress.
-        delta (float)           : Delta EVE.
-        n_plot_paths (int)      : Number of paths to show in fan chart (default: 50).
+        paths (dict)        : Output of simulate_paths() per scenario, keys "Base", "+200bps", "-200bps".
+        eve (dict)          : Output of compute_eve() per scenario, same keys.
+        n_plot_paths (int)  : Number of paths to show in the fan chart (Default: 50).
 
     Returns:
-        None. Displays matplotlib figure.
+        Figure: Showing figure from matplotlib.
     """
 
+    colors = {"Base": "#2563EB", "+200bps": "#DC2626", "-200bps": "#16A34A"}
     fig, axes = plt.subplots(2, 2, figsize = (14, 10))
     fig.suptitle("Economic Theory Model", fontsize = 14, fontweight = "bold")
-    months = np.arange(1, paths_base["r"].shape[1] + 1)
+    months = np.arange(1, paths["Base"]["r"].shape[1] + 1)
 
     # Panel 1: Rate fan chart
     ax = axes[0, 0]
-    for i in range(min(n_plot_paths, paths_base["r"].shape[0])):
-        ax.plot(months, paths_base["r"][i] * 100, color = "#2563EB", alpha = 0.25, linewidth = 0.5)
-        ax.plot(months, paths_stressed["r"][i] * 100, color = "#DC2626", alpha = 0.25, linewidth = 0.5)
-    ax.plot(months, paths_base["r"].mean(axis = 0) * 100,
-            color = "#2563EB", linewidth = 1.5, label = "Base")
-    ax.plot(months, paths_stressed["r"].mean(axis = 0) * 100,
-            color = "#DC2626", linewidth = 1.5, label = "Stressed (+200bps)")
+    for name, color in colors.items():
+        r = paths[name]["r"] * 100
+        ax.plot(months, r[:n_plot_paths].T, color = color, alpha = 0.2, linewidth = 0.5)
+        ax.plot(months, r.mean(axis = 0), color = color, linewidth = 1.8, label = name)
     ax.set_title("Simulated Rate Paths")
     ax.set_xlabel("Month")
     ax.set_ylabel("Rate (%)")
-    ax.legend()
+    ax.set_ylim(top = ax.get_ylim()[1] * 1.12)
+    ax.legend(loc = "upper left", ncol = 3)
 
     # Panel 2: Mean cash flow
     ax = axes[0, 1]
-    ax.plot(months, eve_base["cf_mean"], color = "#2563EB", linewidth = 1.5, label = "Base")
-    ax.plot(months, eve_stressed["cf_mean"], color = "#DC2626", linewidth = 1.5, linestyle = "--", label = "Stressed")
-    ax.set_title("Mean Monthly Cash Flow")
+    for name, color in colors.items():
+        ax.plot(months, eve[name]["cf_mean"], color = color, linewidth = 1.8, label = name)
+    ax.set_title("Mean Monthly Spread Income")
     ax.set_xlabel("Month")
     ax.set_ylabel("Cash flow (MB)")
-    ax.legend()
+    ax.set_ylim(bottom = 0, top = ax.get_ylim()[1] * 1.12)
+    ax.legend(loc = "upper left", ncol = 3)
 
     # Panel 3: PV distribution
     ax = axes[1, 0]
-    ax.hist(
-        eve_base["pv_paths"], bins = 50, color = "#2563EB", alpha = 0.5, density = True,
-        label = f"Base EVE: {eve_base['eve']:,.2f}"
-    )
-    ax.hist(
-        eve_stressed["pv_paths"], bins = 50, color = "#DC2626", alpha = 0.4, density = True,
-            label = f"Stressed EVE: {eve_stressed['eve']:,.2f}"
-    )
-    ax.axvline(eve_base["eve"], color = "#2563EB", linewidth = 1.5, linestyle = "--")
-    ax.axvline(eve_stressed["eve"], color = "#DC2626", linewidth = 1.5, linestyle = "--")
-    ax.set_title("Base and Stressed Distribution")
-    ax.set_xlabel("PV of Benefits (MB)")
-    ax.set_ylabel("Density")
-    ax.legend()
-
-    # Panel 4: ΔEVE summary
-    ax = axes[1, 1]
-    labels = ["Base EVE", "Stressed EVE", "ΔEVE"]
-    values = [eve_base["eve"], eve_stressed["eve"], delta_eve]
-    colors = ["#2563EB", "#DC2626",
-              "#16A34A" if delta_eve >= 0 else "#EA580C"]
-    bars = ax.bar(labels, values, color = colors, alpha = 0.8, edgecolor = "white")
-    for bar, val in zip(bars, values):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + abs(max(values)) * 0.01,
-            f"{val:,.0f}", ha = "center", va = "bottom"
+    for name, color in colors.items():
+        ax.hist(
+            eve[name]["pv_paths"], bins = 40, color = color, alpha = 0.45, density = True,
+            label = f"{name}: {eve[name]['eve']:,.0f}"
         )
-    ax.axhline(0, color = "grey", linewidth = 0.6)
-    ax.set_title(
-        f"ΔEVE: {delta_eve:,.2f} MB")
-    ax.set_ylabel("Value (MB)")
+        ax.axvline(eve[name]["eve"], color = color, linewidth = 1.5, linestyle = "--")
+    ax.set_title("Distribution of EVE")
+    ax.set_xlabel("PV of spread income (MB)")
+    ax.set_ylabel("Density")
+    ax.legend(loc = "upper right")
+
+    # Panel 4: Change in EVE
+    ax = axes[1, 1]
+    shocked = ["-200bps", "+200bps"]
+    delta = [eve[name]["eve"] - eve["Base"]["eve"] for name in shocked]
+    bars = ax.bar(shocked, delta, color = [colors[n] for n in shocked], alpha = 0.8, width = 0.5)
+    ax.bar_label(bars, labels = [f"{v:+,.0f} MB ({v / eve['Base']['eve']:+.1%})" for v in delta], padding = 4)
+    ax.axhline(0, color = "grey", linewidth = 0.8)
+    ax.margins(y = 0.15)
+    ax.set_title("Change in EVE vs Base")
+    ax.set_ylabel("ΔEVE (MB)")
 
     plt.tight_layout()
-    
+
     return plt.show()
 
 # Plot NMD Floor valuation

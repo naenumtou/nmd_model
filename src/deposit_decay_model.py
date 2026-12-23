@@ -38,57 +38,62 @@ def compute_wal(
 
 # Build runoff profile
 def build_runoff_profile(
-    hist_runoff: np.ndarray,
-    seed_rate: float,
-    n_months: int = 60,
-    n_period: int = 24
+    age_balance: pd.Series,
+    hazard_curve: pd.Series,
+    n_months: int = 60
 ) -> dict:
 
     """
-    Build a full runoff profile combining the hazard by age and a seed rate.
+    Build the runoff profile of the existing portfolio from its age structure.
 
     Description:
-        - Months 1 to n_period : Hazard by months on book from the survival decay model.
-        - Months n_period + 1+ : Constant seed rate, the long-run hazard of seasoned balances.
+        The portfolio today is a mix of accounts of different ages. A group of
+        accounts at age a does not restart at age 1: over the next months it
+        runs off at h(a + 1), h(a + 2), ... Its survival after t months is
+            S_a(t) = prod_{k=1..t} (1 - h(a + k))
+        The survival of the whole portfolio is the balance-weighted average
+            S(t) = sum_a B_a * S_a(t) / sum_a B_a
+        and the implied monthly runoff rate is 1 - S(t) / S(t - 1).
 
-        Survival at the start of each month is the cumulative product of
-        (1 - runoff_rate) up to the previous month. The balance still on book
-        at the end of the horizon is the residual, slotted at the horizon.
-        This caps the average maturity at n_months / 12 years, in line with
-        the BCBS 368 cap on the average maturity of core NMD.
+        The balance still on book at the end of the horizon is the residual,
+        slotted at the horizon, so the average maturity cannot exceed
+        n_months / 12 years.
 
     Args:
-        hist_runoff (np.ndarray)        : Monthly hazard by months on book (At least n_period values).
-        seed_rate (float)               : Constant monthly runoff rate after n_period.
-        n_months (int)                  : Total profile horizon in months (Default: 60).
-        n_period (int)                  : Months taken from the hazard by age (Default: 24).
+        age_balance (pd.Series)     : Current balance indexed by months on book.
+        hazard_curve (pd.Series)    : Monthly hazard indexed by months on book (Must cover the oldest age + n_months).
+        n_months (int)              : Profile horizon in months (Default: 60).
 
     Returns:
         dict: {
-            "runoff_rates"  : np.ndarray — monthly runoff rates,
+            "runoff_rates"  : np.ndarray — portfolio runoff rate of each month,
             "survival_prob" : np.ndarray — survival probability at start of each month,
             "cash_flows"    : np.ndarray — share of initial balance leaving each month,
             "residual"      : float      — share of initial balance remaining at the horizon,
             "wal_years"     : float      — weighted average life in years (Residual included),
-            "core_pct"      : float      — same as residual, kept for downstream use
+            "avg_age"       : float      — balance-weighted average months on book today
         }
     """
 
-    runoff_rates = np.empty(n_months)
-    runoff_rates[:n_period] = hist_runoff[:n_period]
-    runoff_rates[n_period:] = seed_rate
+    weights = age_balance / age_balance.sum()
 
-    survival_prob = np.concatenate([[1.0], np.cumprod(1 - runoff_rates)[:-1]])
-    cash_flows = survival_prob * runoff_rates
-    residual = float(survival_prob[-1] * (1 - runoff_rates[-1]))
+    # Balance-weighted survival at the end of each month
+    survival_end = np.zeros(n_months)
+    for age, weight in weights.items():
+        hazard = hazard_curve.loc[age + 1:age + n_months].values
+        survival_end += weight * np.cumprod(1 - hazard)
+
+    survival_prob = np.concatenate([[1.0], survival_end[:-1]])
+    cash_flows = survival_prob - survival_end
+    residual = float(survival_end[-1])
 
     return {
-        "runoff_rates": runoff_rates,
+        "runoff_rates": cash_flows / survival_prob,
         "survival_prob": survival_prob,
         "cash_flows": cash_flows,
         "residual": residual,
         "wal_years": compute_wal(cash_flows, residual),
-        "core_pct": residual
+        "avg_age": float(np.sum(weights.index.values * weights.values))
     }
 
 # IRRBB Repricing buckets
@@ -241,27 +246,56 @@ def build_yield_curve(
 
     return pd.DataFrame(curve, index = market_rate.index)
 
+# Rolling book yield
+def build_book_yield(
+    yield_curve: pd.DataFrame,
+    tenors_years: list
+) -> pd.DataFrame:
+
+    """
+    Compute the yield earned by a rolling investment book in each tenor.
+
+    Description:
+        A book in tenor T is split into equal monthly slices. Every month the
+        oldest slice matures and is reinvested at the current yield, so the book
+        always holds the last 12 * T monthly investments and earns their average:
+            book_yield_t(T) = mean(y_t(T), y_{t-1}(T), ..., y_{t-12T+1}(T))
+        The first 12 * T - 1 months of each tenor have no full book and are NaN.
+
+    Args:
+        yield_curve (pd.DataFrame)  : Market yields, one column per tenor.
+        tenors_years (list)         : Tenor in years of each column, in column order.
+
+    Returns:
+        pd.DataFrame: Book yields with the same shape as yield_curve.
+    """
+
+    return pd.DataFrame(
+        {
+            col: yield_curve[col].rolling(int(tenor * 12)).mean()
+            for col, tenor in zip(yield_curve.columns, tenors_years)
+        }
+    )
+
 # Replicating portfolio
 def static_replicating_portfolio(
     deposit_rate: pd.Series,
     market_rate: pd.Series,
     core_balance_mb: float,
-    tenors_years: list = None,
+    tenors_years: list,
     max_wal_years: float = 5.0,
     max_weight_per_tenor: float = 0.50
 ) -> dict:
 
     """
-    Find optimal weights for a static replicating portfolio of fixed-maturity instruments.
+    Find optimal weights for a static replicating portfolio of rolling fixed-maturity books.
 
     Description:
-        The objective is to find weights w_i such that the portfolio yield moves
-        together with the deposit rate, the gap between them being a stable margin:
-        deposit_rate_t ≈ Σ(w_i x yield_curve_t(tenor_i)) - margin
-
-        This reflects the economic reality that a bank earns the portfolio
-        yield on its core deposits and pays the deposit rate to clients,
-        retaining the margin as net interest income.
+        The weights w_i are chosen so that the portfolio yield moves together
+        with the deposit rate, the gap between them being a stable margin:
+            deposit_rate_t ≈ sum_i w_i * book_yield_t(tenor_i) - margin
+        Each tenor is a rolling book, so it earns the average of past yields
+        rather than the current market yield.
 
         Objective:
             Minimise tracking_error = std(portfolio_yield - deposit_rate)
@@ -270,84 +304,77 @@ def static_replicating_portfolio(
             margin = mean(portfolio_yield - deposit_rate)
 
         Constraints:
-            sum(w_i) = 1                    (fully invested)
-            0 <= w_i <= max_weight_per_tenor (long-only, capped per tenor)
-            WAL = sum(w_i * tenor_i) <= max_wal_years  (IRRBB maturity cap)
+            sum(w_i) = 1                               (Fully invested)
+            0 <= w_i <= max_weight_per_tenor           (Long-only, capped per tenor)
+            sum(w_i * tenor_i) <= max_wal_years        (Average tenor cap)
 
-        The WAL constraint and per-tenor cap prevent degenerate solutions
-        where all weight concentrates in the longest tenor.
+        The sample starts once the longest tenor has a full book. The tracking
+        error should be read against the volatility of the deposit rate itself,
+        which is the error of simply assuming a constant deposit rate.
 
     Args:
-        deposit_rate          (pd.Series) : Client deposit rate (Target to replicate).
-        market_rate           (pd.Series) : 10Y market rate (Used to build yield curve).
-        core_balance_mb       (float)     : Core balance in MB (For notional allocation).
-        tenors_years          (list)      : Tenor list in years (Default: [0.25, 0.5, 1, 2, 3, 5, 10]).
-        max_wal_years         (float)     : WAL cap in years (Default: 5.0).
-        max_weight_per_tenor  (float)     : Max weight per tenor (Default: 0.50 = 50%).
+        deposit_rate (pd.Series)        : Client deposit rate (Target to replicate).
+        market_rate (pd.Series)         : Market rate (Used to build the yield curve).
+        core_balance_mb (float)         : Core balance in MB (For notional allocation).
+        tenors_years (list)             : Tenor list in years.
+        max_wal_years (float)           : Average tenor cap in years (Default: 5.0).
+        max_weight_per_tenor (float)    : Max weight per tenor (Default: 0.50).
 
     Returns:
         dict: {
-            "weights"         : Series — optimal weights per tenor,
-            "margin"          : float  — bank margin (portfolio yield - deposit rate),
-            "notional_mb"     : Series — MB allocated per tenor,
-            "tracking_error"  : float  — std of (portfolio_return - margin - deposit_rate),
-            "portfolio_return": Series — fitted portfolio return series,
-            "yield_curve"     : DataFrame — synthetic yield curve per tenor,
-            "wal_years"       : float  — weighted average tenor
+            "weights"          : Series — optimal weights per tenor,
+            "margin"           : float  — bank margin (Portfolio yield - deposit rate),
+            "notional_mb"      : Series — MB allocated per tenor,
+            "tracking_error"   : float  — std of (portfolio yield - deposit rate),
+            "deposit_std"      : float  — std of the deposit rate over the same months,
+            "correlation"      : float  — correlation of portfolio yield and deposit rate,
+            "portfolio_return" : Series — portfolio yield less margin,
+            "yield_curve"      : DataFrame — market yields per tenor,
+            "book_yield"       : DataFrame — rolling book yields per tenor (Estimation sample),
+            "wal_years"        : float  — weighted average tenor
         }
     """
 
-    if tenors_years is None:
-        tenors_years = [0.25, 0.5, 1, 2, 3, 5, 10]
-
     yield_curve = build_yield_curve(market_rate, tenors_years)
-    combined = pd.concat([deposit_rate, yield_curve], axis = 1).dropna()
-    target = combined.iloc[:, 0].values
-    X = combined.iloc[:, 1:].values
+    book_yield = build_book_yield(yield_curve, tenors_years).dropna()
+    target = deposit_rate.reindex(book_yield.index).values
+    X = book_yield.values
     n_tenors = X.shape[1]
     tenors_arr = np.array(tenors_years)
 
-    # Params: [w_0 ... w_{n-1}]
-    def objective(w):
-        te = float(np.std(X @ w - target))
-        wal = float(np.dot(w, tenors_arr))
-        wal_penalty = max(0, wal - max_wal_years) * 20
-        return te + wal_penalty
-
-    constraints = [
-        {
-            "type": "eq",
-            "fun": lambda w: np.sum(w) - 1
-        }
-    ]
-    
-    bounds = [(0.0, max_weight_per_tenor)] * n_tenors
-    p0 = np.array([1 / n_tenors] * n_tenors)
-
+    # Objective in bps so that the solver tolerance is meaningful
     result = minimize(
-        objective, x0 = p0, method = "SLSQP", bounds = bounds,
-        constraints = constraints, options = {"ftol": 1e-12, "maxiter": 3000}
+        fun = lambda w: float(np.std(X @ w - target)) * 10000,
+        x0 = np.full(n_tenors, 1 / n_tenors),
+        method = "SLSQP",
+        bounds = [(0.0, max_weight_per_tenor)] * n_tenors,
+        constraints = [
+            {"type": "eq", "fun": lambda w: np.sum(w) - 1},
+            {"type": "ineq", "fun": lambda w: max_wal_years - np.dot(w, tenors_arr)}
+        ],
+        options = {"ftol": 1e-10, "maxiter": 3000}
     )
+    if not result.success:
+        raise RuntimeError(f"Replicating portfolio did not converge: {result.message}")
 
     w_opt = result.x
-    margin_opt = float(np.mean(X @ w_opt - target))
-    tenor_labels = yield_curve.columns.tolist()
-    portfolio_ret = pd.Series(
-        X @ w_opt - margin_opt,
-        index = combined.index,
-        name = "portfolio_return"
-    )
-    wal = float(np.dot(w_opt, tenors_arr))
+    portfolio_yield = X @ w_opt
+    margin = float(np.mean(portfolio_yield - target))
+    labels = yield_curve.columns.tolist()
 
     return {
-        "weights": pd.Series(w_opt, index = tenor_labels, name = "weight"),
-        "margin": margin_opt,
-        "notional_mb": pd.Series(w_opt * core_balance_mb, index = tenor_labels, name = "notional_mb"),
-        "tracking_error": float(np.std(X @ w_opt - margin_opt - target)),
-        "portfolio_return": portfolio_ret,
+        "weights": pd.Series(w_opt, index = labels, name = "weight"),
+        "margin": margin,
+        "notional_mb": pd.Series(w_opt * core_balance_mb, index = labels, name = "notional_mb"),
+        "tracking_error": float(np.std(portfolio_yield - target)),
+        "deposit_std": float(np.std(target)),
+        "correlation": float(np.corrcoef(portfolio_yield, target)[0, 1]),
+        "portfolio_return": pd.Series(portfolio_yield - margin, index = book_yield.index, name = "portfolio_return"),
         "yield_curve": yield_curve,
-        "wal_years": wal
+        "book_yield": book_yield,
+        "wal_years": float(np.dot(w_opt, tenors_arr))
     }
+
 # Replicating portfolio table
 def build_replicating_table(
     rep_result: dict,
@@ -355,11 +382,11 @@ def build_replicating_table(
 ) -> pd.DataFrame:
 
     """
-    Build the monthly table of client rate, tenor yields, portfolio yield and margin.
+    Build the monthly table of client rate, book yields, portfolio yield and margin.
 
     Description:
-        For each month the portfolio yield is the weighted sum of the tenor
-        yields with the replicating weights, and the margin is the portfolio
+        For each month the portfolio yield is the weighted sum of the rolling
+        book yields with the replicating weights, and the margin is the portfolio
         yield less the client deposit rate.
 
     Args:
@@ -371,13 +398,10 @@ def build_replicating_table(
             portfolio_yield and margin.
     """
 
-    yield_curve = rep_result["yield_curve"]
-    portfolio_yield = yield_curve.values @ rep_result["weights"].values
-    client_rate = deposit_rate.reindex(yield_curve.index).values
-
-    table = pd.DataFrame({"client_rate": client_rate}, index = yield_curve.index)
-    table = table.join(yield_curve)
+    table = rep_result["book_yield"].copy()
+    portfolio_yield = table.values @ rep_result["weights"].values
+    table.insert(0, "client_rate", deposit_rate.reindex(table.index).values)
     table["portfolio_yield"] = portfolio_yield
-    table["margin"] = portfolio_yield - client_rate
+    table["margin"] = portfolio_yield - table["client_rate"]
 
     return table
