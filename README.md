@@ -5,7 +5,6 @@
 ![NumPy](https://img.shields.io/badge/NumPy-Numerical-green?logo=numpy&style=for-the-badge)
 ![SciPy](https://img.shields.io/badge/SciPy-Scientific%20Computing-blue?logo=scipy&style=for-the-badge)
 ![Matplotlib](https://img.shields.io/badge/Matplotlib-Visualization-blueviolet?style=for-the-badge&logo=Plotly&logoColor=white)
-![Seaborn](https://img.shields.io/badge/Seaborn-Visualization-3775a9?style=for-the-badge&logo=plotly&logoColor=white)
 ![MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
 A complete end-to-end implementation of Non-Maturity Deposit (NMD) Models for IRRBB Measurement, behavioral analysis, and Asset-Liability Management (ALM) — built in Python across 10 sequential Jupyter notebooks.
@@ -33,7 +32,7 @@ Synthetic Data → Behavioral Models → Rate Models → Valuation → Hedging �
 
 ### What makes this implementation distinctive
 - Fully reproducible — Every result can be traced back to Notebook 01's random seed.
-- BCBS 368 Compliant — EVE Discount method, regulatory caps, and scenario shocks follow the standard.
+- Guided by BCBS 368 — Core deposit caps, repricing buckets, and rate shock scenarios follow the logic of the standard. The EVE in Notebook 06 values the deposit franchise including new business, so it is not the regulatory run-off EVE measure.
 - No OOP — All logic implemented as standalone functions with full docstrings.
 - Modular — Each notebook can be modified or extended independently.
 
@@ -95,7 +94,7 @@ NB01: Data Generation
   └─► nmd_cohort.parquet ─────────────────────────────────────► NB02, NB05
         │
         ├─► NB02: Survival Decay
-        │     └─► survival_model.pkl (hazard by months on book) ► NB05
+        │     └─► survival_model.pkl (hazard by months on book, macro stress) ► NB05
         │
         ├─► NB03: Stable/Non-Stable
         │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB08
@@ -104,7 +103,7 @@ NB01: Data Generation
         │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06, NB08
         │
         ├─► NB05: Deposit Decay
-        │     └─► core_balance=3,025 MB, WAL=4.18Y ───────────► NB07, NB10
+        │     └─► core_balance=3,025 MB, WAL=4.18Y (stress 3.43Y) ───────────► NB07, NB10
         │     └─► IRRBB repricing buckets ─────────────────────► NB10
         │
         ├─► NB06: Economic Theory (EVE)
@@ -142,7 +141,7 @@ NB10: IRRBB Integration
 
 | Variable | Unit | Model |
 |---|---|---|
-| Market rate `r_t` | Decimal | AR(1) on levels, long-run mean 5.0% |
+| Market rate `r_t` | Decimal | Medium-term rate (between the 3Y and 5Y points of the curve), AR(1) on levels, long-run mean 5.0% |
 | Repo rate | Decimal | AR(1) on levels, long-run mean 2.5%, correlated with `r_t` (0.80) |
 | Deposit rate `d_t` | Decimal | Partial adjustment toward `0.30·r_t − 0.005`, λ⁺ = 0.15 (rise), λ⁻ = 0.45 (cut) |
 | Balance `D_t` | MB | `Δln D_t = 0.01 − 0.20·(r_t − d_t) − 0.025·1(CDS > 100) + seasonal + ε_t` |
@@ -151,7 +150,7 @@ NB10: IRRBB Integration
 
 **Dataset 2: Cohort panel**
 
-A new cohort opens every month and is tracked as a closed group, so its balance can only run off. The monthly runoff hazard depends on account age and on the macro environment:
+A new cohort opens every month and is tracked as a closed group, so its balance can only run off. The panel is a sample: each cohort opens at 0.4–1.2% of the aggregate balance, so the panel total stays below the aggregate. The monthly runoff hazard depends on account age and on the macro environment:
 
 ```
 logit h(c, a, t) = logit h0(a) + 30·(repo_t − 2.5%) + 15·(unemp_t − 4.0%) + u_c + v_t + e_ct
@@ -309,11 +308,15 @@ S(t) = Σₐ Bₐ · Πₖ₌₁..ₜ (1 − h(a + k)) / Σₐ Bₐ
 WAL = Σ (t/12)·CF_t + 5 × Residual₆₀
 ```
 
-| Item | Value |
-|---|---|
-| Survival at 1 year | 92.1% |
-| Residual at 5 years (slotted at 5Y) | 69.8% |
-| Weighted Average Life | **4.18 years** |
+The same profile is rebuilt under the NB02 macro stress (repo rate +150 bps, unemployment +2 pp, held for the full horizon):
+
+| Item | Base | Stress |
+|---|---|---|
+| Survival at 1 year | 92.1% | 83.7% |
+| Residual at 5 years (slotted at 5Y) | 69.8% | 45.7% |
+| Weighted Average Life | **4.18 years** | **3.43 years** |
+
+Under stress the core balance leaves faster and its average life shortens by about nine months, which matters when long-dated assets are funded with it. The stressed levels lie above the range observed in the sample, so the result extrapolates the estimated sensitivities.
 
 <p align="center">
 <img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_runoff_profile.png" />
@@ -344,7 +347,7 @@ The portfolio follows the direction of the deposit rate, but its tracking error 
 <img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_replicating_portfolio.png" />
 </p>
 
-**Output:** `runoff_model.pkl` (runoff profile, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
+**Output:** `runoff_model.pkl` (base and stressed runoff profiles, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
 
 ### 6. Economic Theory
 <p align="center">
@@ -381,7 +384,7 @@ Under a rate shock the market rate moves in full while the deposit rate follows 
 
 **Limitations:**
 - The spread assumes that the funds earn the current market rate. Funds locked into fixed-rate assets earn the higher rate only as those assets roll over (see Structural Hedge).
-- The volume response to the spread (λ) has a large standard error, so the balance path under stress is indicative.
+- The volume response to the spread (λ) has a large standard error, because month-to-month noise in the balance is far larger than the effect of the spread. Moving λ by one standard error (with the average growth rate held constant) puts ΔEVE between +89 and +319 MB for +200 bps and between −327 and −179 MB for −200 bps: the direction is robust, the size is indicative.
 - EVE covers the whole balance including new business and stops at 60 months.
 
 <p align="center">

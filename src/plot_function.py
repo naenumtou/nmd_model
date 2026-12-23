@@ -362,65 +362,67 @@ def plot_deposit_rate_results(
 # Plot runoff profile
 def plot_hist_runoff(
     profile: dict,
-    irrbb_buckets: pd.DataFrame
+    irrbb_buckets: pd.DataFrame,
+    stress_profile: dict,
+    stress_buckets: pd.DataFrame
 ) -> None:
 
     """
-    Visualise the runoff profile of core deposits.
+    Visualise the runoff profile of core deposits, base vs macro stress.
 
     Description:
-        Panel 1 — Runoff profile: survival probability and monthly cash flows.
-        Panel 2 — IRRBB buckets: balance distribution across repricing time buckets.
+        Panel 1 — Survival of the core balance over the horizon.
+        Panel 2 — IRRBB buckets: share of core balance per repricing bucket.
 
     Args:
-        profile (dict)                  : Output from build_runoff_profile().
-        irrbb_buckets (pd.DataFrame)    : Output from build_irrbb_buckets().
+        profile (dict)                  : Output from build_runoff_profile() at base conditions.
+        irrbb_buckets (pd.DataFrame)    : Output from build_irrbb_buckets() for the base profile.
+        stress_profile (dict)           : Output from build_runoff_profile() under stress.
+        stress_buckets (pd.DataFrame)   : Output from build_irrbb_buckets() for the stressed profile.
 
     Returns:
         Figure: Showing figure from matplotlib.
     """
 
-    fig, axes = plt.subplots(2, 1, figsize = (7, 10))
+    fig, axes = plt.subplots(2, 1, figsize = (8, 10))
     fig.suptitle("Runoff Profile of Core Deposits", fontsize = 14, fontweight = "bold")
+    scenarios = [
+        ("Base", profile, irrbb_buckets, "#2563EB", "-"),
+        ("Stress", stress_profile, stress_buckets, "#DC2626", "--")
+    ]
 
-    # Panel 1: Runoff profile
+    # Panel 1: Survival
     ax = axes[0]
-    months = np.arange(1, len(profile["survival_prob"]) + 1)
-    ax2 = ax.twinx()
-    ax.plot(
-        months, profile["survival_prob"] * 100,
-        color = "#2563EB", linewidth = 1.5, label = "Survival (%)"
-    )
-    ax2.bar(
-        months, profile["cash_flows"] * 100,
-        color = "#DC2626", alpha = 0.5, label = "Monthly runoff (%)"
-    )
-    ax.set_title(f"Runoff Profile | WAL: {profile['wal_years']:.2f} years")
+    for name, prof, _, color, style in scenarios:
+        survival = np.append(prof["survival_prob"], prof["residual"]) * 100
+        ax.plot(
+            np.arange(len(survival)), survival, color = color, linewidth = 2.0,
+            linestyle = style, label = f"{name} (WAL: {prof['wal_years']:.2f} years)"
+        )
+    ax.set_title("Surviving Core Balance")
     ax.set_xlabel("Month")
     ax.set_ylabel("Survival (%)")
-    ax2.set_ylabel("Monthly runoff (%)")
-    lines1, labels1 = ax.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, labels1 + labels2)
+    ax.set_ylim(0, 105)
+    ax.legend(loc = "lower left")
 
     # Panel 2: IRRBB buckets
     ax = axes[1]
-    buckets = irrbb_buckets.reset_index()
-    bars = ax.bar(
-        buckets["bucket"], buckets["balance_mb"],
-        color = "#2563EB", alpha = 0.8, edgecolor = "white"
-    )
-    for bar, pct in zip(bars, buckets["pct_of_core"]):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 0.5,
-            f"{pct:.2f}%", ha = "center", va = "bottom"
+    x = np.arange(len(irrbb_buckets))
+    width = 0.4
+    for i, (name, _, buckets, color, _) in enumerate(scenarios):
+        bars = ax.bar(
+            x + (i - 0.5) * width, buckets["pct_of_core"], width = width,
+            color = color, alpha = 0.8, edgecolor = "white", label = name
         )
+        ax.bar_label(bars, fmt = "%.1f", fontsize = 8, padding = 2)
+    ax.set_xticks(x)
+    ax.set_xticklabels(irrbb_buckets.index)
     ax.set_title("IRRBB Repricing Buckets")
-    ax.set_ylabel("Balance (MB)")
+    ax.set_ylabel("Share of core balance (%)")
+    ax.legend(loc = "upper left")
 
     plt.tight_layout()
-    
+
     return plt.show()
 
 # Plot replicating portfolio

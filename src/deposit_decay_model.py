@@ -175,7 +175,7 @@ def build_yield_curve(
             - phi (persistence): short tenors are reactive (low phi), long tenors
               are sticky (high phi). This mimics how short-end rates track the
               central bank more closely than long-end rates.
-            - term_premium: calibrated to produce a realistic upward-sloping
+            - term_premium: spread over the medium-term market rate, calibrated to produce a realistic upward-sloping
               curve with a positive slope from 3M to 10Y.
             - idiosyncratic vol: higher at the short end (monetary policy noise),
               lower at the long end (inflation expectations are sticky).
@@ -184,7 +184,7 @@ def build_yield_curve(
         tenors so that the optimizer can assign meaningful weights.
 
     Args:
-        market_rate (pd.Series)  : 10Y market rate series, indexed by date.
+        market_rate (pd.Series)  : Medium-term market rate series, indexed by date.
         tenors_years (list)      : Tenor lengths in years (e.g., [0.25, 0.5, 1, 2, 3, 5, 10]).
 
     Returns:
@@ -192,8 +192,8 @@ def build_yield_curve(
     """
 
     rng = np.random.default_rng(99)
-    r10 = market_rate.values
-    n = len(r10)
+    r = market_rate.values
+    n = len(r)
 
     # Short rates react fast to market, long rates are sticky
     phi_map = {
@@ -238,7 +238,7 @@ def build_yield_curve(
         vol = vol_map[t]
         idio = rng.normal(0, vol, n)
         series = np.empty(n)
-        long_run = r10 + tp
+        long_run = r + tp
         series[0] = long_run[0]
         for i in range(1, n):
             series[i] = phi * series[i-1] + (1 - phi) * long_run[i] + idio[i]

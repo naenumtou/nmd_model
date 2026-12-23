@@ -77,7 +77,7 @@ def generate_market_rates(
     eps_mkt  = corr * common_shock + np.sqrt(1 - corr ** 2) * idio_market
     eps_repo = corr * common_shock + np.sqrt(1 - corr ** 2) * idio_repo
 
-    # Market rate: 10Y bond yield
+    # Market rate: medium-term market rate (between the 3Y and 5Y points of the curve)
     mkt = np.empty(n)
     mkt[0] = 0.055   # start at 5.5%
     for t in range(1, n):
@@ -367,7 +367,8 @@ def generate_cohort_panel(
     Description:
         A new cohort of accounts is opened every month. Each cohort is a closed
         group (no further inflows), so its balance can only run off. The opening
-        balance is a random 1-3% share of the aggregate balance in that month.
+        balance is a random 0.4-1.2% share of the aggregate balance in that month, so
+        the panel is a sample that stays below the aggregate balance.
 
         The monthly runoff hazard of cohort c at age a (months on book) in month t is:
             logit h(c, a, t) = logit h0(a)
@@ -431,7 +432,7 @@ def generate_cohort_panel(
         hazard = 1 / (1 + np.exp(-logit_h))
 
         # Closed cohort balance path
-        bal_0 = df["balance"].iloc[t0] * rng.uniform(0.01, 0.03)
+        bal_0 = df["balance"].iloc[t0] * rng.uniform(0.004, 0.012)
         balance = bal_0 * np.concatenate([[1.0], np.cumprod(1 - hazard)])
 
         rows.append(
