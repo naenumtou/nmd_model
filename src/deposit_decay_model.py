@@ -3,40 +3,38 @@ import numpy as np
 import pandas as pd
 import warnings
 
-from scipy.optimize import minimize, differential_evolution
+from scipy.optimize import minimize
 
 warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
 
 # Weighted Average Life (WAL)
 def compute_wal(
-    survival_prob: np.ndarray,
-    runoff_rates: np.ndarray
+    cash_flows: np.ndarray,
+    residual: float
 ) -> float:
 
     """
-    Compute Weighted Average Life (WAL) from a runoff profile.
+    Compute Weighted Average Life (WAL) from a runoff profile with a residual.
 
     Description:
-        WAL = sum(t_i * CF_i) / sum(CF_i)
-        where CF_i = survival_prob[i] * runoff_rate[i] (balance leaving at month i)
-        and t_i = i / 12 (time in years).
+        WAL = sum(t_i * CF_i) + T * residual
+        where CF_i is the share of the initial balance leaving in month i,
+        t_i = i / 12 (time in years), and the residual is the share still on
+        book at the end of the horizon, slotted at the horizon T = n / 12.
+        CF_i and the residual add up to 1, so no normalisation is needed.
 
     Args:
-        survival_prob (np.ndarray) : Survival probability at start of each month.
-        runoff_rates (np.ndarray)  : Monthly runoff rates.
+        cash_flows (np.ndarray)    : Share of initial balance leaving each month.
+        residual (float)           : Share of initial balance remaining at the horizon.
 
     Returns:
         float: Weighted average life in years.
     """
 
-    n = len(runoff_rates)
+    n = len(cash_flows)
     months = np.arange(1, n + 1)
-    cash_flows = survival_prob[:n] * runoff_rates
-    total_cf = cash_flows.sum()
-    if total_cf == 0:
-        return 0.0
-    
-    return float(np.sum((months / 12) * cash_flows) / total_cf)
+
+    return float(np.sum((months / 12) * cash_flows) + (n / 12) * residual)
 
 # Build runoff profile
 def build_runoff_profile(
@@ -47,118 +45,50 @@ def build_runoff_profile(
 ) -> dict:
 
     """
-    Build a full runoff profile combining historical rates and a seed rate.
+    Build a full runoff profile combining the hazard by age and a seed rate.
 
     Description:
-        - Months 1-12  : Observed historical hazard rates from survival decay model.
-        - Months 13+   : Constant seed runoff rate (optimized).
+        - Months 1 to n_period : Hazard by months on book from the survival decay model.
+        - Months n_period + 1+ : Constant seed rate, the long-run hazard of seasoned balances.
 
-        Survival probability at each month is the cumulative product of
-        (1 - runoff_rate) from month 1 to that month.
+        Survival at the start of each month is the cumulative product of
+        (1 - runoff_rate) up to the previous month. The balance still on book
+        at the end of the horizon is the residual, slotted at the horizon.
+        This caps the average maturity at n_months / 12 years, in line with
+        the BCBS 368 cap on the average maturity of core NMD.
 
     Args:
-        hist_runoff (np.ndarray)        : Historical monthly runoff rates for months n.
-        seed_rate (float)               : Constant runoff rate from month 13 onward.
-        n_months (int)                  : Total profile horizon in months (default: 60).
-        n_period (int)                  : Total historical months runoff rate (default: 24).
+        hist_runoff (np.ndarray)        : Monthly hazard by months on book (At least n_period values).
+        seed_rate (float)               : Constant monthly runoff rate after n_period.
+        n_months (int)                  : Total profile horizon in months (Default: 60).
+        n_period (int)                  : Months taken from the hazard by age (Default: 24).
 
     Returns:
         dict: {
             "runoff_rates"  : np.ndarray — monthly runoff rates,
             "survival_prob" : np.ndarray — survival probability at start of each month,
-            "cash_flows"    : np.ndarray — balance leaving each month (% of initial),
-            "wal_years"     : float      — weighted average life in years,
-            "core_pct"      : float      — surviving balance at end of horizon
+            "cash_flows"    : np.ndarray — share of initial balance leaving each month,
+            "residual"      : float      — share of initial balance remaining at the horizon,
+            "wal_years"     : float      — weighted average life in years (Residual included),
+            "core_pct"      : float      — same as residual, kept for downstream use
         }
     """
 
     runoff_rates = np.empty(n_months)
-    runoff_rates[:n_period] = hist_runoff[:min(n_period, len(hist_runoff))]
+    runoff_rates[:n_period] = hist_runoff[:n_period]
     runoff_rates[n_period:] = seed_rate
 
-    survival_prob = np.empty(n_months)
-    survival_prob[0] = 1.0
-    for t in range(1, n_months):
-        survival_prob[t] = survival_prob[t - 1] * (1 - runoff_rates[t - 1])
-
+    survival_prob = np.concatenate([[1.0], np.cumprod(1 - runoff_rates)[:-1]])
     cash_flows = survival_prob * runoff_rates
-    wal = compute_wal(survival_prob, runoff_rates)
-    core_pct = float(survival_prob[-1] * (1 - runoff_rates[-1]))
+    residual = float(survival_prob[-1] * (1 - runoff_rates[-1]))
 
     return {
         "runoff_rates": runoff_rates,
         "survival_prob": survival_prob,
         "cash_flows": cash_flows,
-        "wal_years": wal,
-        "core_pct": core_pct
-    }
-
-# Find the seed rate
-def optimize_seed_rate(
-    hist_runoff: np.ndarray,
-    max_wal_years: float = 5.0,
-    max_core_pct: float = 0.90,
-    n_months: int = 60,
-    n_period: int = 24
-) -> dict:
-
-    """
-    Find the seed runoff rate that maximises WAL subject to IRRBB constraints.
-
-    Description:
-        Maximise   WAL(seed_rate)
-        Subject to WAL  <= max_wal_years   (BCBS IRRBB behavioural maturity cap)
-                   core % <= max_core_pct  (regulatory deposit cap)
-                   seed_rate >= 0
-
-        A lower seed rate → slower long-run runoff → longer WAL.
-        Uses differential_evolution for global optimality.
-
-    Args:
-        hist_runoff_12m (np.ndarray)    : Historical runoff rates for months 1-12.
-        max_wal_years (float)           : Maximum WAL in years (default: 5.0).
-        max_core_pct (float)            : Maximum core % at end of horizon (default: 0.90).
-        n_months (int)                  : Horizon in months (default: 60).
-        n_period (int)                  : Total historical months runoff rate (default: 24).
-
-    Returns:
-        dict: {
-            "seed_rate" : float — optimal seed runoff rate,
-            "wal_years" : float — resulting WAL,
-            "core_pct"  : float — surviving core % at end of horizon,
-            "profile"   : dict  — full runoff profile,
-            "converged" : bool  — whether constraints were satisfied
-        }
-    """
-
-    def neg_wal(seed):
-        profile = build_runoff_profile(hist_runoff, seed[0], n_months, n_period)
-        wal = profile["wal_years"]
-        core = profile["core_pct"]
-        penalty = 0.0
-        if wal > max_wal_years:
-            penalty += 1000 * (wal - max_wal_years) ** 2
-        if core > max_core_pct:
-            penalty += 1000 * (core - max_core_pct) ** 2
-        return -wal + penalty
-
-    result = differential_evolution(
-        neg_wal, bounds = [(0.001, 0.30)], seed = 42, tol = 1e-8, maxiter = 500
-    )
-
-    best_seed = float(result.x[0])
-    best_profile = build_runoff_profile(hist_runoff, best_seed, n_months, n_period)
-    converged = (
-        best_profile["wal_years"] <= max_wal_years
-        and best_profile["core_pct"] <= max_core_pct
-    )
-
-    return {
-        "seed_rate": best_seed,
-        "wal_years": best_profile["wal_years"],
-        "core_pct": best_profile["core_pct"],
-        "profile": best_profile,
-        "converged": converged
+        "residual": residual,
+        "wal_years": compute_wal(cash_flows, residual),
+        "core_pct": residual
     }
 
 # IRRBB Repricing buckets
@@ -173,7 +103,8 @@ def build_irrbb_buckets(
     Description:
         Allocates core deposit cash flows into standard IRRBB time buckets.
         Cash flow at month t = survival_prob[t] * runoff_rate[t] * core_balance_mb.
-        Residual surviving balance at end of 60-month horizon goes to 5Y+ bucket.
+        The residual balance still on book at the end of the 60-month horizon
+        is slotted at 5 years and shown in the "5Y+" row.
 
     Args:
         profile (dict)          : Output from build_runoff_profile().
@@ -324,7 +255,8 @@ def static_replicating_portfolio(
     Find optimal weights for a static replicating portfolio of fixed-maturity instruments.
 
     Description:
-        The objective is to find weights w_i and a margin m such that:
+        The objective is to find weights w_i such that the portfolio yield moves
+        together with the deposit rate, the gap between them being a stable margin:
         deposit_rate_t ≈ Σ(w_i x yield_curve_t(tenor_i)) - margin
 
         This reflects the economic reality that a bank earns the portfolio
@@ -332,13 +264,15 @@ def static_replicating_portfolio(
         retaining the margin as net interest income.
 
         Objective:
-            Minimise tracking_error = std(portfolio_return - margin - deposit_rate)
+            Minimise tracking_error = std(portfolio_yield - deposit_rate)
+        The standard deviation does not depend on a constant, so the margin is
+        not a decision variable. It is computed after optimisation as
+            margin = mean(portfolio_yield - deposit_rate)
 
         Constraints:
             sum(w_i) = 1                    (fully invested)
             0 <= w_i <= max_weight_per_tenor (long-only, capped per tenor)
             WAL = sum(w_i * tenor_i) <= max_wal_years  (IRRBB maturity cap)
-            margin >= 0                     (non-negative bank margin)
 
         The WAL constraint and per-tenor cap prevent degenerate solutions
         where all weight concentrates in the longest tenor.
@@ -373,12 +307,9 @@ def static_replicating_portfolio(
     n_tenors = X.shape[1]
     tenors_arr = np.array(tenors_years)
 
-    # Params: [w_0 ... w_{n-1}, margin]
-    def objective(params):
-        w = params[:n_tenors]
-        margin = params[n_tenors]
-        portfolio = X @ w - margin
-        te = float(np.std(portfolio - target))
+    # Params: [w_0 ... w_{n-1}]
+    def objective(w):
+        te = float(np.std(X @ w - target))
         wal = float(np.dot(w, tenors_arr))
         wal_penalty = max(0, wal - max_wal_years) * 20
         return te + wal_penalty
@@ -386,20 +317,20 @@ def static_replicating_portfolio(
     constraints = [
         {
             "type": "eq",
-            "fun": lambda p: np.sum(p[:n_tenors]) - 1
+            "fun": lambda w: np.sum(w) - 1
         }
     ]
     
-    bounds = [(0.0, max_weight_per_tenor)] * n_tenors + [(0.0, 0.10)]
-    p0 = np.array([1 / n_tenors] * n_tenors + [0.03])
+    bounds = [(0.0, max_weight_per_tenor)] * n_tenors
+    p0 = np.array([1 / n_tenors] * n_tenors)
 
     result = minimize(
         objective, x0 = p0, method = "SLSQP", bounds = bounds,
         constraints = constraints, options = {"ftol": 1e-12, "maxiter": 3000}
     )
 
-    w_opt = result.x[:n_tenors]
-    margin_opt = float(result.x[n_tenors])
+    w_opt = result.x
+    margin_opt = float(np.mean(X @ w_opt - target))
     tenor_labels = yield_curve.columns.tolist()
     portfolio_ret = pd.Series(
         X @ w_opt - margin_opt,
@@ -417,3 +348,36 @@ def static_replicating_portfolio(
         "yield_curve": yield_curve,
         "wal_years": wal
     }
+# Replicating portfolio table
+def build_replicating_table(
+    rep_result: dict,
+    deposit_rate: pd.Series
+) -> pd.DataFrame:
+
+    """
+    Build the monthly table of client rate, tenor yields, portfolio yield and margin.
+
+    Description:
+        For each month the portfolio yield is the weighted sum of the tenor
+        yields with the replicating weights, and the margin is the portfolio
+        yield less the client deposit rate.
+
+    Args:
+        rep_result (dict)           : Output from static_replicating_portfolio().
+        deposit_rate (pd.Series)    : Client deposit rate indexed by date.
+
+    Returns:
+        pd.DataFrame: Indexed by date with columns client_rate, one column per tenor,
+            portfolio_yield and margin.
+    """
+
+    yield_curve = rep_result["yield_curve"]
+    portfolio_yield = yield_curve.values @ rep_result["weights"].values
+    client_rate = deposit_rate.reindex(yield_curve.index).values
+
+    table = pd.DataFrame({"client_rate": client_rate}, index = yield_curve.index)
+    table = table.join(yield_curve)
+    table["portfolio_yield"] = portfolio_yield
+    table["margin"] = portfolio_yield - client_rate
+
+    return table

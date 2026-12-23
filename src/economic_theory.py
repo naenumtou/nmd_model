@@ -5,44 +5,46 @@ import warnings
 
 warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
 
-# Carlibration
+# Calibration
 def calibrate_all(
     market_rate: pd.Series,
     deposit_rate: pd.Series,
     balance: pd.Series,
     cds_spread: pd.Series,
-    beta_2: float,
-    gamma: float,
-    alpha: float
+    threshold_model: dict
 ) -> dict:
 
     """
     Calibrate all four driver equations from historical data.
 
     Description:
-        Estimates parameters for each dynamic equation and builds the Cholesky
-        factor from residual correlations to preserve co-movement in simulation.
+        Estimates the parameters of each driver and builds the Cholesky factor
+        of the residual correlations to preserve co-movement in simulation.
 
         Equations:
-        1. Rate AR(1):    Δr_t = μ·Δr_{t-1} + ε_r
-        2. Deposit ECM:   Δd_t = β·Δr_t + κ·(d_{t-1} - gamma·r_{t-1} - rho) + ε_d
-        3. Volume:        Δln(D_t) = φ + λ·(r_t - d_t) + θ·1(CDS>50bps) + ε_v
-        4. CDS log AR(1): Δln(CDS_t) = η - rho·ln(CDS_{t-1}) + ε_c
+        1. Rate AR(1) on levels:  r_t = mu + phi * (r_{t-1} - mu) + e_r
+        2. Deposit rate:          threshold model from the deposit rate notebook,
+                                  d_t = d_{t-1} + lambda_t * (beta * r_t - g - d_{t-1}) + e_d
+                                  with lambda_t = lambda_up if the gap > 0, lambda_down otherwise
+        3. Volume:                dln(D_t) = phi_v + lam * (r_t - d_t) + theta * 1(CDS_t > 100)
+                                             + s_q1 * 1(Jan-Mar) + s_q4 * 1(Oct-Dec) + e_v
+        4. CDS log AR(1):         dln(CDS_t) = eta - rho * ln(CDS_{t-1}) + e_c
+
+        The deposit rate parameters are taken as estimated; only the residual
+        volatility is measured here.
 
     Args:
         market_rate (pd.Series)     : Market rate series.
         deposit_rate (pd.Series)    : Client deposit rate series.
         balance (pd.Series)         : Deposit balance series.
         cds_spread (pd.Series)      : CDS spread series (bps).
-        beta_2 (float)              : Short-term pass-through from JVD Model.
-        gamma (float)               : Long-run pass-through from Threshold Model.
-        alpha (float)               : Bank spread from Beta Regression.
+        threshold_model (dict)      : Output from fit_threshold_model().
 
     Returns:
         dict: {
-            "rate"    : dict — {mu, sigma_r, r0},
-            "deposit" : dict — {kappa, sigma_d, d0},
-            "volume"  : dict — {phi, lam, theta, sigma_v, D0},
+            "rate"    : dict — {mu, phi, sigma_r, r0},
+            "deposit" : dict — {beta, g, lambda_up, lambda_down, sigma_d, d0},
+            "volume"  : dict — {phi, lam, theta, s_q1, s_q4, sigma_v, D0, start_month},
             "cds"     : dict — {eta, rho, sigma_c, cds0},
             "chol"    : np.ndarray — lower Cholesky factor (4x4)
         }
@@ -52,24 +54,33 @@ def calibrate_all(
     d = deposit_rate.values
     D = balance.values
     cds = cds_spread.values
+    month = market_rate.index.month.values
 
-    # Rate AR(1) on changes
-    dr = np.diff(r)
-    mu = float(np.linalg.lstsq(dr[:-1].reshape(-1, 1), dr[1:], rcond = None)[0][0])
-    eps_r = dr[1:] - mu * dr[:-1]
+    # Rate AR(1) on levels
+    Xr = np.column_stack([np.ones(len(r) - 1), r[:-1]])
+    br = np.linalg.lstsq(Xr, r[1:], rcond = None)[0]
+    phi_r = float(br[1])
+    mu_r = float(br[0] / (1 - phi_r))
+    eps_r = r[1:] - Xr @ br
 
-    # Deposit kappa via error correction
-    dd = np.diff(d)
-    lhs = dd - beta_2 * dr[:len(dd)]
-    ect = d[:-1] - gamma * r[:-1] - alpha
-    kappa = float(np.linalg.lstsq(ect.reshape(-1, 1), lhs, rcond = None)[0][0])
-    eps_d = lhs - kappa * ect
+    # Deposit rate: threshold model residuals
+    beta, g = threshold_model["beta"], threshold_model["g"]
+    lambda_up, lambda_down = threshold_model["lambda_up"], threshold_model["lambda_down"]
+    gap = beta * r[1:] - g - d[:-1]
+    lam = np.where(gap > 0, lambda_up, lambda_down)
+    eps_d = d[1:] - (d[:-1] + lam * gap)
 
-    # Volume OLS - Δ(r-d) avoids spurious level correlation
+    # Volume
     dlogD = np.diff(np.log(D))
-    dspread = np.diff(r - d)
-    cds_dummy = (cds[:len(dlogD)] > 50).astype(float)
-    Xv = np.column_stack([np.ones(len(dlogD)), dspread, cds_dummy])
+    Xv = np.column_stack(
+        [
+            np.ones(len(dlogD)),
+            r[1:] - d[1:],
+            (cds[1:] > 100).astype(float),
+            (month[1:] <= 3).astype(float),
+            (month[1:] >= 10).astype(float)
+        ]
+    )
     bv = np.linalg.lstsq(Xv, dlogD, rcond = None)[0]
     eps_v = dlogD - Xv @ bv
 
@@ -80,37 +91,32 @@ def calibrate_all(
     bc = np.linalg.lstsq(Xc, dlc, rcond = None)[0]
     eps_c = dlc - Xc @ bc
 
-    # Cholesky from residuals
-    min_len = min(len(eps_r), len(eps_d[1:]), len(eps_v[1:]), len(eps_c[1:]))
-    R = np.column_stack(
-        [
-            eps_r[-min_len:],
-            eps_d[1:][-min_len:],
-            eps_v[1:][-min_len:],
-            eps_c[1:][-min_len:]
-        ]
-    )
-    corr_mat = np.corrcoef(R.T)
-    corr_mat = (corr_mat + corr_mat.T) / 2
-    np.fill_diagonal(corr_mat, 1.0)
+    # Cholesky from residuals (All aligned on t = 1, ..., n - 1)
+    corr_mat = np.corrcoef(np.column_stack([eps_r, eps_d, eps_v, eps_c]).T)
     chol = np.linalg.cholesky(corr_mat)
 
     return {
-        "rate": {"mu": mu, "sigma_r": float(np.std(eps_r)), "r0": float(r[-1])},
-        "deposit": {"kappa": kappa, "sigma_d": float(np.std(eps_d)), "d0": float(d[-1])},
-        "volume": {"phi": float(bv[0]), "lam": float(bv[1]), "theta": float(bv[2]),
-                   "sigma_v": float(np.std(eps_v)), "D0": float(D[-1])},
-        "cds": {"eta": float(bc[0]), "rho": float(-bc[1]),
-                "sigma_c": float(np.std(eps_c)), "cds0": float(cds[-1])},
+        "rate": {"mu": mu_r, "phi": phi_r, "sigma_r": float(np.std(eps_r)), "r0": float(r[-1])},
+        "deposit": {
+            "beta": beta, "g": g, "lambda_up": lambda_up, "lambda_down": lambda_down,
+            "sigma_d": float(np.std(eps_d)), "d0": float(d[-1])
+        },
+        "volume": {
+            "phi": float(bv[0]), "lam": float(bv[1]), "theta": float(bv[2]),
+            "s_q1": float(bv[3]), "s_q4": float(bv[4]),
+            "sigma_v": float(np.std(eps_v)), "D0": float(D[-1]),
+            "start_month": int(month[-1] % 12 + 1)
+        },
+        "cds": {
+            "eta": float(bc[0]), "rho": float(-bc[1]),
+            "sigma_c": float(np.std(eps_c)), "cds0": float(cds[-1])
+        },
         "chol": chol
     }
 
 # Simulation
 def simulate_paths(
     params: dict,
-    beta_2: float,
-    gamma: float,
-    alpha: float,
     n_paths: int = 1000,
     n_months: int = 60,
     rate_shock: float = 0.0,
@@ -122,23 +128,21 @@ def simulate_paths(
 
     Description:
         Generates n_paths x n_months simulations using the calibrated equations:
-        1. r_t  = max(r_{t-1} + μ·Δr_{t-1} + ε_r,  -0.006)
-        2. d_t  = max(d_{t-1} + β·Δr_t + κ·ect_{t-1} + ε_d,  0.001)
-        3. D_t  = D_{t-1} · exp(φ + λ·Δ(r_t-d_t) + θ·1(cds>50) + ε_v)
-        4. CDS_t = via log AR(1)
+        1. r_t   = mu' + phi * (r_{t-1} - mu') + e_r,  mu' = mu + shock, r_0 = r0 + shock
+        2. d_t   = max(d_{t-1} + lambda_t * (beta * r_t - g - d_{t-1}) + e_d, 0.001)
+        3. D_t   = D_{t-1} * exp(phi_v + lam * (r_t - d_t) + theta * 1(CDS_t > 100) + seasonal_t + e_v)
+        4. CDS_t = exp(ln CDS_{t-1} + eta - rho * ln CDS_{t-1} + e_c)
 
-        Volume uses Δ(r-d) consistent with calibration.
-        Correlated shocks: ε = chol @ (rho ⊙ z),  z ~ N(0, I_4)
+        The rate shock moves both the starting rate and the long-run mean, so
+        it is a persistent parallel shift rather than a jump that mean-reverts away.
+        Correlated shocks: e = chol @ (sigma * z),  z ~ N(0, I_4).
 
     Args:
-        params (dict): Output from calibrate_all().
-        beta_2 (float): Short-term pass-through.
-        gamma (float): Long-run pass-through.
-        alpha (float): Bank spread.
-        n_paths (int): Number of simulation paths (default: 1000).
-        n_months (int): Horizon in months (default: 60).
-        rate_shock (float): Parallel shift to starting rate (default: 0).
-        seed (int): Random seed (default: 42).
+        params (dict)       : Output from calibrate_all().
+        n_paths (int)       : Number of simulation paths (Default: 1000).
+        n_months (int)      : Horizon in months (Default: 60).
+        rate_shock (float)  : Parallel shift of the market rate (Default: 0).
+        seed (int)          : Random seed (Default: 42).
 
     Returns:
         dict: {
@@ -158,6 +162,11 @@ def simulate_paths(
     chol = params["chol"]
     sigma = np.array([rp_["sigma_r"], dp_["sigma_d"], vp_["sigma_v"], cp_["sigma_c"]])
 
+    # Calendar month of each simulated step for the seasonal effect
+    cal_month = (vp_["start_month"] - 1 + np.arange(n_months)) % 12 + 1
+    seasonal = np.where(cal_month <= 3, vp_["s_q1"], np.where(cal_month >= 10, vp_["s_q4"], 0.0))
+    mu_r = rp_["mu"] + rate_shock
+
     r_paths = np.empty((n_paths, n_months))
     d_paths = np.empty((n_paths, n_months))
     D_paths = np.empty((n_paths, n_months))
@@ -176,29 +185,20 @@ def simulate_paths(
         d_p[0] = dp_["d0"]
         D_p[0] = vp_["D0"]
         c_p[0] = cp_["cds0"]
-        dr_prev = 0.0
-        prev_spread = r_p[0] - d_p[0]
 
         for t in range(1, n_months):
-            dr_t = rp_["mu"] * dr_prev + eps[t, 0]
-            r_p[t] = max(r_p[t - 1] + dr_t, -0.006)
-            dr_prev = dr_t
+            r_p[t] = mu_r + rp_["phi"] * (r_p[t - 1] - mu_r) + eps[t, 0]
 
-            ect_t = d_p[t - 1] - gamma * r_p[t - 1] - alpha
-            d_p[t] = max(d_p[t - 1] + beta_2 * dr_t + dp_["kappa"] * ect_t + eps[t, 1], 0.001)
+            gap = dp_["beta"] * r_p[t] - dp_["g"] - d_p[t - 1]
+            lam = dp_["lambda_up"] if gap > 0 else dp_["lambda_down"]
+            d_p[t] = max(d_p[t - 1] + lam * gap + eps[t, 1], 0.001)
 
-            curr_spread = r_p[t] - d_p[t]
-            dspread_t = curr_spread - prev_spread
-            prev_spread = curr_spread
-            cds_dd = 1.0 if c_p[t - 1] > 50 else 0.0
+            lc_prev = np.log(c_p[t - 1])
+            c_p[t] = np.exp(lc_prev + cp_["eta"] - cp_["rho"] * lc_prev + eps[t, 3])
+
+            stress = 1.0 if c_p[t] > 100 else 0.0
             D_p[t] = D_p[t - 1] * np.exp(
-                vp_["phi"] + vp_["lam"] * dspread_t + vp_["theta"] * cds_dd + eps[t, 2]
-            )
-
-            lc_prev = np.log(max(c_p[t - 1], 1.0))
-            c_p[t] = np.clip(
-                np.exp(lc_prev + cp_["eta"] + cp_["rho"] * lc_prev + eps[t, 3]),
-                1.0, 2000.0
+                vp_["phi"] + vp_["lam"] * (r_p[t] - d_p[t]) + vp_["theta"] * stress + seasonal[t] + eps[t, 2]
             )
 
         r_paths[p] = r_p
@@ -223,7 +223,8 @@ def compute_eve(
 
     Description:
         Cash flow uses spread-minus-shock to isolate NMD benefit:
-            CF_t = D_t x ((r_t - shock) - d_t)
+            CF_t = D_t x ((r_t - shock) - d_t) / 12
+        Rates are annual and the cash flow is monthly, hence the division by 12.
 
         Stripping shock from r ensures CF measures sensitivity of NMD value
         to rate change, not windfall from higher rate level. This is consistent
@@ -255,7 +256,7 @@ def compute_eve(
     shock = paths["rate_shock"]
 
     # CF: Strip shock from r to measure NMD sensitivity not rate level
-    cf = D * ((r - shock) - d)
+    cf = D * ((r - shock) - d) / 12
 
     # Discount
     if discount_method == "fixed":

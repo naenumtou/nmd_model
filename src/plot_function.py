@@ -359,7 +359,7 @@ def plot_deposit_rate_results(
 
     return plt.show()
 
-# Plot historical runoff proflie
+# Plot runoff profile
 def plot_hist_runoff(
     profile: dict,
     irrbb_buckets: pd.DataFrame
@@ -381,7 +381,7 @@ def plot_hist_runoff(
     """
 
     fig, axes = plt.subplots(2, 1, figsize = (7, 10))
-    fig.suptitle("Historical runoff profile", fontsize = 14, fontweight = "bold")
+    fig.suptitle("Runoff Profile of Core Deposits", fontsize = 14, fontweight = "bold")
     fmt = mdates.DateFormatter("%Y")
     loc = mdates.YearLocator(2)
 
@@ -397,7 +397,7 @@ def plot_hist_runoff(
         months, profile["cash_flows"] * 100,
         color = "#DC2626", alpha = 0.5, label = "Monthly runoff (%)"
     )
-    ax.axvline(24, color = "grey", linewidth = 1.0, linestyle = "--", label = "Historical Ending")
+    ax.axvline(24, color = "grey", linewidth = 1.0, linestyle = "--", label = "End of hazard by age")
     ax.set_title(f"Runoff Profile | WAL: {profile['wal_years']:.2f} years")
     ax.set_xlabel("Month")
     ax.set_ylabel("Survival (%)")
@@ -491,6 +491,37 @@ def plot_replicate_port(
 
     return plt.show()
 
+# Plot yield curves
+def plot_yield_curve(
+    yield_curve: pd.DataFrame
+) -> None:
+
+    """
+    Plot the synthetic yield curve history per tenor.
+
+    Description:
+        One line per tenor over time, showing the term structure used by the
+        replicating portfolio.
+
+    Args:
+        yield_curve (pd.DataFrame): Yield curve indexed by date, one column per tenor.
+
+    Returns:
+        Figure: Showing figure from matplotlib.
+    """
+
+    fig, ax = plt.subplots(figsize = (10, 6))
+    for col in yield_curve.columns:
+        ax.plot(yield_curve.index, yield_curve[col] * 100, linewidth = 1.2, label = col)
+    ax.set_title("Yield Curves", fontsize = 14, fontweight = "bold")
+    ax.set_ylabel("Rate (%)")
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+    ax.xaxis.set_major_locator(mdates.YearLocator(2))
+    ax.legend(loc = "upper right")
+    plt.tight_layout()
+
+    return plt.show()
+
 # Plot EVE
 def plot_economic_theory_results(
     paths_base: dict,
@@ -523,7 +554,7 @@ def plot_economic_theory_results(
     """
 
     fig, axes = plt.subplots(2, 2, figsize = (14, 10))
-    fig.suptitle("Economic Theory Model")
+    fig.suptitle("Economic Theory Model", fontsize = 14, fontweight = "bold")
     months = np.arange(1, paths_base["r"].shape[1] + 1)
 
     # Panel 1: Rate fan chart

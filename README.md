@@ -45,7 +45,6 @@ nmd_model/
 │   ├── stable_model.pkl
 │   ├── threshold_model.pkl
 │   ├── runoff_model.pkl
-│   ├── replicating_weights.pkl
 │   ├── yield_curve.pkl
 │   └── dynamics_model.pkl
 ├── notebooks/
@@ -75,7 +74,10 @@ nmd_model/
 │   ├── 01_data_generation.png
 │   ├── 02_survival_decay.png
 │   ├── 03_stable_nonstable.png
-│   └── 04_deposit_rate_model.png
+│   ├── 04_deposit_rate_model.png
+│   ├── 05_runoff_profile.png
+│   ├── 05_replicating_portfolio.png
+│   └── 06_economic_theory.png
 ├── data/          
 │   ├── processed
 │   └── raw/
@@ -94,7 +96,7 @@ NB01: Data Generation
         │
         ├─► NB02: Survival Decay
         │     └─► hazard_rate.pkl (hazard by months on book) ───► NB05
-        │     └─► survival_model.pkl (survival curve, stress) 
+        │     └─► survival_model.pkl (long-run hazard 0.56%) ───► NB05
         │
         ├─► NB03: Stable/Non-Stable
         │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB08
@@ -103,11 +105,11 @@ NB01: Data Generation
         │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06, NB08
         │
         ├─► NB05: Deposit Decay
-        │     └─► core_balance=3,823 MB, WAL=2.85Y ───────────► NB06, NB08, NB09, NB10
+        │     └─► core_balance=3,025 MB, WAL=3.63Y ───────────► NB07, NB10
         │     └─► IRRBB repricing buckets ─────────────────────► NB10
         │
         ├─► NB06: Economic Theory (EVE)
-        │     └─► EVE=7,870 MB, ΔEVE=−1,062 MB ─────────────────► NB10
+        │     └─► dynamics_model.pkl, EVE=919 MB, ΔEVE(+200bps)=−216 MB ► NB07, NB10
         │
         ├─► NB07: NMD Floor
         │     └─► Floor K=0%: 21 MB, K=d₀: 50 MB ──────────────► NB10
@@ -282,57 +284,78 @@ Banks raise deposit rates slowly but cut them quickly, protecting margins on the
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/c0a98820-d1ab-4628-9e35-c633e11d2747" />
 </p>
 
-**Purpose:** Build a forward 60-month(s) runoff portfolio profile of core deposits and producing by replicating portfolio for the IRRBB Repricing gap distribution.
+**Purpose:** Build two views of the core deposit, each answering a different question.
+
+| Component | Question | Used for |
+|---|---|---|
+| Runoff profile | When does the core balance leave the bank? | IRRBB repricing buckets, NMD floor, IRRBB report |
+| Static replicating portfolio | Which fixed-maturity tenors reproduce the deposit rate, and at what margin? | Funds transfer pricing and investment of core deposits |
 
 **Core Balance Formula:**
 ```
 Core Balance = Total Balance × stable_pct × (1 − β)
-             = 5,039 MB × 96.36% × (1 − 0.2072) = 3,850 MB
+             = 5,039.6 MB × 85.63% × (1 − 0.2991) = 3,024.9 MB  (60.0% of total)
 ```
-- `stable_pct`: Behavioural stability (does not exhibit volatile withdrawal patterns)
-- `(1 − β)`: Repricing stickiness (does not reprice immediately when market rates change)
+- `stable_pct`: Share of balance that stays through a severe 12-month outflow (NB03)
+- `(1 − β)`: Repricing stickiness, the share whose rate does not follow the market (NB04)
 
-#### 5.1 Historical Runoff Profile
-```python
-Maximise  WAL(seed)
-s.t.      WAL ≤ 5.0Y            # BCBS 368 cap
-          Core_remaining ≤ 90%  # BCBS 368 cap
+#### 5.1 Runoff Profile
+- Months 1–24: hazard by months on book from the survival decay model (NB02)
+- Months 25–60: seed rate = long-run hazard of seasoned balances measured from the cohort data, **0.56% per month**
+- The balance still on book after 60 months is slotted at 5 years, keeping the average maturity within the 5-year BCBS 368 cap for core retail NMD
 ```
-Solved by `scipy.optimize.differential_evolution` with tolerance 1e-8.
-
-#### 5.2 Replicating Portfolio
-```
-Minimise  std(X·w − margin − deposit_rate)
-s.t.      Σwᵢ = 1,  WAL ≤ 5Y,  0 ≤ wᵢ ≤ 50%
+WAL = Σ (t/12)·CF_t + 5 × Residual₆₀
 ```
 
-**Output:** Weight Average Life (WAL) = **2.85 years**
+| Item | Value |
+|---|---|
+| Survival at 1 year | 81.1% |
+| Residual at 5 years (slotted at 5Y) | 58.9% |
+| Weighted Average Life | **3.63 years** |
 
 <p align="center">
-<img width="1380" height="986" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/b1fd0826-de7a-430b-814b-32d0b91a45b3" />
+<img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_runoff_profile.png" />
 </p>
+
+#### 5.2 Static Replicating Portfolio
+```
+Minimise  std(X·w − deposit_rate)
+s.t.      Σwᵢ = 1,  WAL ≤ 5Y,  0 ≤ wᵢ ≤ 50%
+Margin  = mean(X·w − deposit_rate)
+```
+The standard deviation does not depend on a constant, so the margin is computed after optimisation rather than estimated.
+
+| Item | Value |
+|---|---|
+| Weights | 6M 25.2%, 1Y 24.8%, 3Y 50.0% |
+| Average tenor | 1.87 years |
+| Margin | 3.24% |
+| Tracking error | 0.42% |
+
+<p align="center">
+<img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_replicating_portfolio.png" />
+</p>
+
+**Output:** `runoff_model.pkl` (profile, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
 
 ### 6. Economic Theory
 <p align="center">
 <img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/8de5608b-dde7-4d91-8bc2-ea50093f795a" />
 </p>
 
-**Purpose:** Measure the present value of the bank's future NMD Spread income, and quantify its sensitivity to interest rate shocks.
+**Purpose:** Measure the present value of the bank's future NMD spread income, and quantify its sensitivity to interest rate shocks.
 
-**Cash Flow Definition:** The shock is *subtracted from r_t* to isolate true NMD Sensitivity, not rate-level windfall. Without this, stressed EVE always exceeds base EVE and ΔEVE is always positive that economically meaningless.
+**Cash Flow Definition:** The shock is *subtracted from r_t* to isolate the true NMD sensitivity, not the rate-level windfall. Without this, stressed EVE always exceeds base EVE and ΔEVE is always positive, which is economically meaningless. Rates are annual and cash flows monthly, hence the division by 12.
 ```
-CF_t = D_t × ((r_t − shock) − d_t)
+CF_t = D_t × ((r_t − shock) − d_t) / 12
 ```
-**Four jointly simulated drivers (1,000 paths × 60 months):**
+**Four jointly simulated drivers (1,000 paths × 60 months), shocks correlated through the Cholesky factor of historical residuals:**
 | Driver | Model | Key Feature |
 |---|---|---|
-| `r_t` | AR(1) on changes | Mean reverts to 5% |
-| `d_t` | Error Correction Model | `Δd_t = β₂·Δr_t + κ·(d_{t-1} − γ·r_{t-1} − α)` |
-| `D_t` | Log-linear balance | Falls when opportunity cost (r−d) or CDS rises |
+| `r_t` | AR(1) on levels | Mean reverts to μ = 4.84% (φ = 0.84); a shock moves both r₀ and μ, a persistent parallel shift |
+| `d_t` | Threshold model from NB04 | `d_t = d_{t−1} + λ_t·(β·r_t − g − d_{t−1})`, λ⁺ = 0.174 when rates rise, λ⁻ = 0.519 when they fall |
+| `D_t` | Log-linear balance | Falls when opportunity cost (r − d) rises (λ = −0.18) or CDS > 100 bps (θ = −1.5%), with Q1 outflow / Q4 inflow seasonality |
 | `CDS_t` | Log AR(1) | Always positive, mean reverts |
-
-**Error Correction speed (κ = -0.0580):**
-Only ~5.8% of any disequilibrium gap closes per month. After a +200bps shock, deposit rates take ~14 months to close half the gap — this slow adjustment creates the negative ΔEVE.
 
 **EVE Calculation:**
 ```
@@ -340,16 +363,18 @@ EVE = mean(Σ CF_t / (1 + r₀/12)^t) over 1,000 paths
 ```
 
 **EVE Sensitivity Results:**
-| Scenario | EVE (MB) | ΔEVE (MB) |
-|---|---|---|
-| Base | 9,504 | — |
-| +200bps | 8,290 | −1,214 |
+| Scenario | EVE (MB) | P5 – P95 (MB) | ΔEVE (MB) |
+|---|---|---|---|
+| Base | 919 | 791 – 1,058 | — |
+| +200bps | 703 | 605 – 809 | −216 (−23.5%) |
 
-The bank is **liability-sensitive**: rising rates compress the NMD spread and reduce franchise value.
+After a +200bps shift the deposit rate climbs toward its new equilibrium (≈ +60 bps = β × 200 bps) and the higher opportunity cost pulls balances out, so the spread income shrinks and the value of NMD benefits falls.
 
 <p align="center">
-<img width="1390" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/e6cd34ac-9510-4fd8-b601-c65fac66d0e2" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/06_economic_theory.png" />
 </p>
+
+**Output:** `dynamics_model.pkl`
 
 ### 7. NMD Floor
 <p align="center">
