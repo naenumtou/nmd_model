@@ -131,10 +131,6 @@ NB10: IRRBB Integration
 
 ## Project Details
 ### 1. Synthetic Data Generation
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/8e3a4b45-50f2-4eed-9efb-c5ffed67f0e5" />
-</p>
-
 **Purpose:** Generate 150 months of realistic NMD Data capturing the joint dynamics of market rate, deposit rate, deposit balance, macro-economic variables and CDS spread, together with a cohort panel for behavioural runoff analysis. The real NMD Data is proprietary and varies significantly across institutions. Synthetic data allows full reproducibility, and because the true parameters are known, every model in the repository can be checked against them.
 
 **Dataset 1: Aggregate monthly data**
@@ -168,10 +164,6 @@ New accounts run off at about 2.5% per month and the hazard settles at 0.6% per 
 </p>
 
 ### 2. Survival Decay Model
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/fefa8aee-71c2-45fe-84e6-ea68b195db90" />
-</p>
-
 **Purpose:** Measure how quickly deposit balances run off as accounts age, and how the runoff profile shifts under macro stress. The aggregate balance series mixes new and seasoned money: young accounts run off fast while seasoned accounts are sticky. Tracking cohorts by months on book separates this age effect from calendar-time (macro) effects.
 
 **Method — Discrete-time hazard model on cohort data:**
@@ -204,10 +196,6 @@ Cox PH is designed for binary events (closed vs. open). NMD has *partial runoff*
 </p>
 
 ### 3. Stable / Non-Stable Decomposition
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/efbe6d3d-2316-42fc-9e7f-5c4158d38c99" />
-</p>
-
 **Purpose:** Separate the deposit balance into a stable portion, which is expected to stay through a severe outflow, and a non-stable portion, which may leave. Only the stable portion can be invested long term. Investing volatile balances in long duration assets creates liquidity risk.
 
 **Method — 12-month Volume-at-Risk:**
@@ -244,10 +232,6 @@ stable_pct = 1 + shock
 </p>
 
 ### 4. Deposit Rate Model
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/7710d3d3-0453-4fe1-940e-1d0e889f589d" />
-</p>
-
 **Purpose:** Model how deposit rates respond to changes in market rates, both how much is passed through in the long run and how fast. The pass-through speed determines how quickly the bank's funding cost increases when rates rise. Slow pass-through means sticky deposit rates that keep spreads wide for longer, creating implicit duration risk.
 
 **Method — Asymmetric threshold (partial adjustment) model:**
@@ -277,10 +261,6 @@ Banks raise deposit rates slowly but cut them quickly, protecting margins on the
 </p>
 
 ### 5. Deposit Decay Model
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/c0a98820-d1ab-4628-9e35-c633e11d2747" />
-</p>
-
 **Purpose:** Build two views of the core deposit, each answering a different question.
 
 | Component | Question | Used for |
@@ -350,10 +330,6 @@ The portfolio follows the direction of the deposit rate, but its tracking error 
 **Output:** `runoff_model.pkl` (base and stressed runoff profiles, core balance, balance profile, IRRBB buckets), `yield_curve.pkl`
 
 ### 6. Economic Theory
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/8de5608b-dde7-4d91-8bc2-ea50093f795a" />
-</p>
-
 **Purpose:** Measure the present value of the bank's future NMD spread income, and quantify its sensitivity to interest rate shocks.
 
 **Cash Flow Definition:** The bank earns the market rate on the funds and pays the deposit rate to clients. Rates are annual and cash flows monthly, hence the division by 12.
@@ -394,10 +370,6 @@ Under a rate shock the market rate moves in full while the deposit rate follows 
 **Output:** `dynamics_model.pkl`
 
 ### 7. NMD Floor
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/d894fdaf-8652-4912-9e38-ce87e81568f2" />
-</p>
-
 **Purpose:** Value the bank's implicit protection against paying negative deposit rates if market rates fall below zero.
 
 **Bachelier (Normal) Model:** Black's model assigns zero value to options far out-of-the-money (K ≪ F), producing nonsensical results near zero rates. Bachelier's normal distribution correctly prices low-strike floors.
@@ -423,10 +395,6 @@ where  d = (F_t − K) / (σ_n·√T)
 </p>
 
 ### 8. Structual Hedge - Caterpillar
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/0cb17ac8-4ec0-45e4-9ee4-9e25b4c2b86b" />
-</p>
-
 **Purpose:** Implement a rolling bond investment strategy that permanently fixes asset duration to match liability WAL.
 
 **The problem — Duration Drift:**
@@ -465,10 +433,6 @@ Only 1 of 5 tranches (20%) rolls per year, so rate shocks pass through slowly:
 </p>
 
 ### 9. Wealth Allocation Model
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/1cf328fc-5080-4781-acb7-808aa0e84a22" />
-</p>
-
 **Purpose:** Optimally allocate core balance across Caterpillar, Floating, and Liquidity Buffer to maximise NII under EVE and liquidity constraints.
 
 ```
@@ -502,10 +466,6 @@ Assets concentrate at Overnight (liquidity buffer) and 5Y+ (caterpillar). No ass
 </p>
 
 ### 10. IRRBB Reporting
-<p align="center">
-<img width="1536" height="1024" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/8ed872c1-3f08-49ac-a07f-99300c41dcf8" />
-</p>
-
 <p align="center">
 <img width="1389" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/f800c995-ee5c-4cf8-8bba-dd60e00014d1" />
 </p>
