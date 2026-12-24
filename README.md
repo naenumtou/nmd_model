@@ -44,7 +44,9 @@ nmd_model/
 │   ├── threshold_model.pkl
 │   ├── runoff_model.pkl
 │   ├── yield_curve.pkl
-│   └── dynamics_model.pkl
+│   ├── dynamics_model.pkl
+│   ├── floor_model.pkl
+│   └── hedge_model.pkl
 ├── notebooks/
 │   ├── 01_data_generation.ipynb
 │   ├── 02_survival_decay.ipynb
@@ -75,7 +77,9 @@ nmd_model/
 │   ├── 04_deposit_rate_model.png
 │   ├── 05_runoff_profile.png
 │   ├── 05_replicating_portfolio.png
-│   └── 06_economic_theory.png
+│   ├── 06_economic_theory.png
+│   ├── 07_nmd_floor.png
+│   └── 08_structural_hedge.png
 ├── data/          
 │   ├── processed
 │   └── raw/
@@ -97,23 +101,23 @@ NB01: Data Generation
         │     └─► survival_model.pkl (hazard by months on book, macro stress) ► NB05
         │
         ├─► NB03: Stable/Non-Stable
-        │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB08
+        │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05
         │
         ├─► NB04: Deposit Rate Model
-        │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06, NB08
+        │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06
         │
         ├─► NB05: Deposit Decay
-        │     └─► core_balance=3,025 MB, WAL=4.18Y (stress 3.43Y) ───────────► NB07, NB10
+        │     └─► core_balance=3,025 MB, WAL=4.18Y (stress 3.43Y) ───────────► NB07, NB08, NB10
         │     └─► IRRBB repricing buckets ─────────────────────► NB10
         │
         ├─► NB06: Economic Theory (EVE)
         │     └─► dynamics_model.pkl, EVE=915 MB, ΔEVE(+200/−200bps)=+196/−259 MB ► NB07, NB10
         │
         ├─► NB07: NMD Floor
-        │     └─► Floor K=0%: 23 MB, K=d₀: 46 MB ──────────────► NB10
+        │     └─► floor_model.pkl (cost 0.0 MB, 1.3 MB at −200bps) ► NB10
         │
         ├─► NB08: Structural Hedge
-        │     └─► 5Y/5 tranches, NII=186 MB ────────────────────► NB09, NB10
+        │     └─► hedge_model.pkl (7Y/7 tranches, net NII=127 MB) ─► NB09, NB10
         │
         └─► NB09: Wealth Allocation
               └─► w_cat=85%, NII=172 MB, LCR=173%, NSFR=135% ──► NB10
@@ -370,67 +374,69 @@ Under a rate shock the market rate moves in full while the deposit rate follows 
 **Output:** `dynamics_model.pkl`
 
 ### 7. NMD Floor
-**Purpose:** Value the bank's implicit protection against paying negative deposit rates if market rates fall below zero.
+**Purpose:** Value the floor embedded in the client deposit rate. When market rates fall far enough, the bank cannot cut the deposit rate below a minimum, and the difference is an extra funding cost.
 
-**Bachelier (Normal) Model:** Black's model assigns zero value to options far out-of-the-money (K ≪ F), producing nonsensical results near zero rates. Bachelier's normal distribution correctly prices low-strike floors.
+**Method — Bachelier floorlets on the NB06 rate process:**
 ```
-Floorlet_t = D_t × P_t × [(K − F_t)·N(−d) + σ_n·√T·n(d)]
-where  d = (F_t − K) / (σ_n·√T)
+Extra cost_t = D_t × max(k − (β·r_t − g), 0) / 12
+             = D_t × β × max(K − r_t, 0) / 12,      K = (k + g) / β
 ```
+- `k` = 0.10% is the minimum deposit rate, the same as in NB06. Because the deposit rate follows the market only partly, this corresponds to a market rate of `K` = **2.01%**.
+- `r_t` is normal with the mean and standard deviation of the AR(1) process. Mean reversion keeps the uncertainty at about 0.7% instead of growing with time.
+- The depositor holds the option, so its value is a **cost to the bank**.
 
-**Floor Valuation Results:**
-| Strike | Floor Value | Interpretation |
-|---|---|---|
-| K = 0% | 23 MB | Protection against negative rates |
-| K = d₀ = 0.73% | 46 MB | ATM floor, the protection against any rate cut |
+**Results:**
+| Market rate shift | Market rate | Cost of the floor | Delta per +1 bp |
+|---|---|---|---|
+| Current | 4.55% | 0.0 MB | 0.000 MB |
+| −100 bps | 3.55% | 0.03 MB | −0.001 MB |
+| −200 bps | 2.55% | 1.3 MB | −0.041 MB |
+| −300 bps | 1.55% | 13.7 MB | −0.228 MB |
 
-**Greeks (finite difference, scaled per bps) (K = 0%):**
-| Greek | Value | Interpretation |
-|---|---|---|
-| Delta | −0.24 MB/bps | Value falls 0.24 MB per 1bps rate rise |
-| Vega | +0.97 MB/bps | Value rises 0.97 MB per 1bps vol increase |
+The floor is irrelevant at today's rates, 254 bps above the strike, and becomes expensive quickly once the market rate approaches 2%. The simulated deposit rates in NB06 already respect this minimum, so the cost explains part of that ΔEVE and must not be added to it.
 
 <p align="center">
-<img width="690" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/7ff6135c-d968-4c02-8a1a-0fa6b8f641ce" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/07_nmd_floor.png" />
 </p>
 
-### 8. Structual Hedge - Caterpillar
-**Purpose:** Implement a rolling bond investment strategy that permanently fixes asset duration to match liability WAL.
+**Output:** `floor_model.pkl`
 
-**The problem — Duration Drift:**
-Buying a single 5Y bond means duration shrinks from 5Y to 1Y over time while liability WAL stays constant that creating an ever-changing mismatch. **The Caterpillar solution:** Split core balance into N equal tranches and invest one per year, all at the same tenor:
+### 8. Structural Hedge - Caterpillar
+**Purpose:** Invest the core deposit in a rolling set of fixed-rate tranches whose average maturity matches the deposit.
 
+**The problem — maturity drift:** A single 7Y bond shortens every year while the deposit keeps its life. **The caterpillar** splits the core balance into as many equal tranches as the tenor has years; one tranche matures every year and is reinvested at the full tenor, so the average stays constant:
 ```
-avg_duration = target_tenor − (N − 1) / 2
+average maturity = (T + 1) / 2
+choose the longest T with average maturity ≤ WAL of the core deposit
+NII = Core × (average yield of the tranches on their investment dates − deposit rate)
 ```
+Assets that outlast the deposit would have to be refinanced at an unknown rate, so the hedge is kept at or below the WAL.
 
-With 5Y tenor and 5 tranches: `avg_duration = 5 − 2 = 3.0Y` — permanently matches WAL = 2.85Y.
+**Selection (WAL = 4.18 years):**
+| Tenor / tranches | Average maturity | Gap to WAL | Yield | Net NII |
+|---|---|---|---|---|
+| 5Y / 5 | 3.0Y | −1.18Y | 4.69% | 119.6 MB |
+| 6Y / 6 | 3.5Y | −0.68Y | 4.79% | 122.9 MB |
+| **7Y / 7** | **4.0Y** | **−0.18Y** | **4.93%** | **126.9 MB** |
+| 8Y / 8 | 4.5Y | +0.32Y | 5.04% | Longer than the deposit |
 
-**Grid search selects optimal configuration:**
-| Tenor | N | Avg Duration | Gap | Yield | Feasible |
-|---|---|---|---|---|---|
-| 5Y | 3 | 4.0Y | +1.15Y | 4.85% | ✗ |
-| **5Y** | **5** | **3.0Y** | **+0.15Y** | **4.85%** | **✓ Best** |
-| 5Y | 6 | 2.5Y | −0.35Y | 4.85% | ✗ Duration Gap |
+**Hedge effect (change in economic value of the core deposit):**
+| Runoff | Shock | Unhedged | Hedged |
+|---|---|---|---|
+| Base | +200 bps | +195 MB | +11 MB |
+| Base | −200 bps | −214 MB | −11 MB |
+| Macro stress | +200 bps | +163 MB | −21 MB |
+| Macro stress | −200 bps | −178 MB | +25 MB |
 
-**Key Results:**
-| Metric | Value |
-|---|---|
-| Configuration | 5Y tenor / 5 tranches |
-| Tranche size | 770 MB |
-| Portfolio yield | 4.85% |
-| NII annual | 186 MB |
+Holding the core deposit in overnight assets leaves the bank exposed to falling rates; the caterpillar removes about 95% of that exposure. Under the macro stress the deposit shortens to 3.43 years and the hedge becomes 0.57 years too long, so the remaining exposure turns towards rising rates.
 
-**NII Sensitivity:**
-Only 1 of 5 tranches (20%) rolls per year, so rate shocks pass through slowly:
-```
-ΔNII Year 1     = 770 MB × 1% = +7.7 MB  (per +100bps)
-ΔNII Fully Rolled = 3,823 MB × 1% = +38.5 MB  (per +100bps)
-```
+**NII sensitivity:** One of 7 tranches rolls each year, so a +200 bps shock adds 8.6 MB to annual NII in year 1 and 60.5 MB once all tranches have rolled.
 
 <p align="center">
-<img width="1386" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/262c3aac-5d3e-4526-875f-07e923925990" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/08_structural_hedge.png" />
 </p>
+
+**Output:** `hedge_model.pkl`
 
 ### 9. Wealth Allocation Model
 **Purpose:** Optimally allocate core balance across Caterpillar, Floating, and Liquidity Buffer to maximise NII under EVE and liquidity constraints.

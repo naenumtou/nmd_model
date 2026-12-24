@@ -1,186 +1,157 @@
-
 import numpy as np
 import pandas as pd
-import warnings
 
 from scipy.stats import norm
 
-warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
-
-# Bachelier Model
-def bachelier_floorlet(
-    F: float,
-    K: float,
-    T: float,
-    sigma_n: float,
-    P: float,
-    notional: float
-) -> float:
+# Rate distribution
+def build_rate_distribution(
+    rate_params: dict,
+    n_months: int = 60,
+    rate_shock: float = 0.0
+) -> dict:
 
     """
-    Price a single floorlet using the Bachelier (normal) model.
+    Mean and standard deviation of the future market rate under the AR(1) model.
 
     Description:
-        Bachelier model assumes rate follows arithmetic (normal) Brownian motion.
-        Preferred over Black's log-normal model for near-zero or negative rates,
-        and for NMD where strike is often far below the current forward rate.
-
-        Formula:
-            Floorlet = notional x P x [(K-F)·N(-d) + rho_n·√T·n(d)]
-            d = (F - K) / (rho_n · √T)
-
-        When T → 0: Floorlet → notional x P x max(K-F, 0)  (intrinsic value)
+        With r_t = mu + phi * (r_{t-1} - mu) + e_t the rate t months ahead is
+        normally distributed with
+            F_t = mu + phi^t * (r0 - mu)
+            s_t = sigma_r * sqrt((1 - phi^(2t)) / (1 - phi^2))
+        Because the rate mean-reverts, s_t levels off instead of growing with
+        the square root of time. A shock shifts both r0 and mu, the same
+        persistent parallel shift as in the economic theory model.
 
     Args:
-        F (float)           : Forward rate for the period.
-        K (float)           : Floor strike rate.
-        T (float)           : Time to expiry in years.
-        sigma_n (float)     : Annualised normal (absolute) volatility.
-        P (float)           : Discount factor P(0, T).
-        notional (float)    : Notional balance (MB).
+        rate_params (dict)      : Rate parameters {mu, phi, sigma_r, r0} from calibrate_all().
+        n_months (int)          : Horizon in months (Default: 60).
+        rate_shock (float)      : Parallel shift of the market rate (Default: 0).
 
     Returns:
-        float: Floorlet value in MB.
+        dict: {
+            "mean"  : np.ndarray — expected market rate per month,
+            "std"   : np.ndarray — standard deviation per month,
+            "r0"    : float      — shocked current rate
+        }
     """
 
-    if T <= 0:
-        return float(notional * P * max(K - F, 0))
+    t = np.arange(1, n_months + 1)
+    mu = rate_params["mu"] + rate_shock
+    r0 = rate_params["r0"] + rate_shock
+    phi = rate_params["phi"]
 
-    vol_sqrt_t = sigma_n * np.sqrt(T)
-    if vol_sqrt_t < 1e-10:
-        return float(notional * P * max(K - F, 0))
-
-    d = (F - K) / vol_sqrt_t
-    value = notional * P * ((K - F) * norm.cdf(-d) + vol_sqrt_t * norm.pdf(d))
-    
-    return float(value)
+    return {
+        "mean": mu + phi ** t * (r0 - mu),
+        "std": rate_params["sigma_r"] * np.sqrt((1 - phi ** (2 * t)) / (1 - phi ** 2)),
+        "r0": float(r0)
+    }
 
 # Price the NMD floor
 def price_nmd_floor(
     balance_profile: np.ndarray,
-    forward_rates: np.ndarray,
-    sigma_n: float,
-    r0: float,
-    strike: float = 0.0,
-    n_months: int = 60
+    rate_params: dict,
+    deposit_params: dict,
+    floor_rate: float = 0.001,
+    rate_shock: float = 0.0
 ) -> dict:
 
     """
-    Price the NMD floor as a sum of Bachelier floorlets.
+    Price the floor on the client deposit rate as a sum of Bachelier floorlets.
 
     Description:
-        Iterates over each monthly period and prices one floorlet per period:
+        Without a floor the deposit rate would settle at beta * r_t - g. The bank
+        pays at least the floor rate, so the extra cost per month is
+            D_t * max(floor_rate - (beta * r_t - g), 0) / 12
+            = D_t * beta * max(K - r_t, 0) / 12,   K = (floor_rate + g) / beta
+        K is the floor expressed as a strike on the market rate. With r_t normal,
+        mean F_t and standard deviation s_t, each floorlet is a Bachelier put:
+            E[max(K - r_t, 0)] = (K - F_t) * N(-d) + s_t * n(d),   d = (F_t - K) / s_t
 
-            Floor = Σ_{t=1}^{n_months} Floorlet(F_t, K, t/12, rho_n, P_t, D_t)
-
-        Discount factors use a flat curve at r0:
-            P_t = exp(-r0 x t/12)
-
-        The floor value represents the implicit benefit the bank receives from
-        depositors who accept a deposit rate that cannot go below the strike —
-        equivalent to the cost of purchasing this floor in the derivatives market.
+        The depositor holds the option, so the value is a cost to the bank.
+        The gradual adjustment of the deposit rate is ignored, i.e. the deposit
+        rate is taken at its long-run equilibrium.
 
     Args:
         balance_profile (np.ndarray)    : Core balance at start of each month (MB).
-        forward_rates (np.ndarray)      : Forward rate per period.
-        sigma_n (float)                 : Annualised normal vol.
-        r0 (float)                      : Current rate for discount curve.
-        strike (float)                  : Floor strike (default: 0.0 = zero-floor).
-        n_months (int)                  : Number of periods (default: 60).
+        rate_params (dict)              : Rate parameters from calibrate_all().
+        deposit_params (dict)           : Deposit rate parameters {beta, g} from calibrate_all().
+        floor_rate (float)              : Minimum client deposit rate (Default: 0.001).
+        rate_shock (float)              : Parallel shift of the market rate (Default: 0).
 
     Returns:
         dict: {
-            "floor_value"       : float      — total floor value (MB),
-            "floorlet_values"   : np.ndarray — value per period (MB),
-            "discount_factors"  : np.ndarray — P(0,t) per period,
-            "pct_of_core"       : float      — floor value as % of core balance,
-            "strike"            : float      — strike used
+            "floor_value"     : float      — cost of the floor (MB),
+            "floorlet_values" : np.ndarray — cost per month (MB),
+            "strike"          : float      — floor as a strike on the market rate,
+            "pct_of_core"     : float      — cost as a share of the core balance
         }
     """
 
-    months = np.arange(1, n_months + 1)
-    discount_factors = np.exp(-r0 * months / 12)
+    n_months = len(balance_profile)
+    dist = build_rate_distribution(rate_params, n_months, rate_shock)
+    beta = deposit_params["beta"]
+    strike = (floor_rate + deposit_params["g"]) / beta
 
-    floorlet_values = np.array([
-        bachelier_floorlet(
-            F = forward_rates[t],
-            K = strike,
-            T = (t + 1) / 12,
-            sigma_n = sigma_n,
-            P = discount_factors[t],
-            notional = balance_profile[t]
-        )
-        for t in range(n_months)
-    ])
-
-    floor_value = float(floorlet_values.sum())
-    core_balance = float(balance_profile[0])
+    d = (dist["mean"] - strike) / dist["std"]
+    payoff = (strike - dist["mean"]) * norm.cdf(-d) + dist["std"] * norm.pdf(d)
+    discount = np.exp(-dist["r0"] * np.arange(1, n_months + 1) / 12)
+    floorlets = balance_profile * beta * payoff / 12 * discount
 
     return {
-        "floor_value": floor_value,
-        "floorlet_values": floorlet_values,
-        "discount_factors": discount_factors,
-        "pct_of_core": floor_value / core_balance if core_balance > 0 else 0.0,
-        "strike": strike
+        "floor_value": float(floorlets.sum()),
+        "floorlet_values": floorlets,
+        "strike": float(strike),
+        "pct_of_core": float(floorlets.sum() / balance_profile[0])
     }
 
-# Greeks of the NMD floor
-def floor_sensitivity(
+# Floor per rate scenario
+def build_floor_table(
     balance_profile: np.ndarray,
-    forward_rates: np.ndarray,
-    sigma_n: float,
-    r0: float,
-    strike: float = 0.0,
-    bump_r: float = 0.0001,
-    bump_sigma: float = 0.0001
-) -> dict:
+    rate_params: dict,
+    deposit_params: dict,
+    floor_rate: float,
+    shocks: list,
+    bump: float = 0.0001
+) -> pd.DataFrame:
 
     """
-    Compute Greeks of the NMD floor via finite difference bumps.
+    Cost and sensitivities of the floor under parallel rate shifts.
 
     Description:
-        Delta  : dFloor/dr0         — sensitivity to parallel rate shift (+1bps)
-        Vega   : dFloor/d(sigma)    — sensitivity to vol shift (+1bps normal vol)
-
-        Both are computed via central difference:
-            Greek = (Floor(x + bump) - Floor(x - bump)) / (2 x bump)
+        For each shift the floor is repriced and two sensitivities are computed
+        by central difference with a 1 bp bump:
+            Delta : change in cost per 1 bp rise of the market rate
+            Vega  : change in cost per 1 bp rise of the annualised rate volatility,
+                    sigma_n = sigma_r * sqrt(12)
 
     Args:
-        balance_profile (np.ndarray)    : Core balance per month (MB).
-        forward_rates (np.ndarray)      : Forward rates per period.
-        sigma_n (float)                 : Annualised normal vol.
-        r0 (float)                      : Current rate.
-        strike (float)                  : Floor strike (default: 0.0).
-        bump_r (float)                  : Rate bump for delta (default: 1bps).
-        bump_sigma (float)              : Vol bump for vega (default: 1bps).
+        balance_profile (np.ndarray)    : Core balance at start of each month (MB).
+        rate_params (dict)              : Rate parameters from calibrate_all().
+        deposit_params (dict)           : Deposit rate parameters from calibrate_all().
+        floor_rate (float)              : Minimum client deposit rate.
+        shocks (list)                   : Parallel shifts of the market rate, e.g. [0, -0.01, -0.02].
+        bump (float)                    : Bump size (Default: 0.0001).
 
     Returns:
-        dict: {
-            "delta"     : float — dFloor/dr0 per 1bps rate shift (MB per bps),
-            "vega"      : float — dFloor/d(sigma) per 1bps vol shift (MB per bps),
-            "delta_pct" : float — delta as % of floor value,
-            "vega_pct"  : float — vega as % of floor value
-        }
+        pd.DataFrame: Indexed by shift in bps with columns market_rate, floor_value,
+            pct_of_core, delta_per_bp, vega_per_bp.
     """
 
-    def floor_val(fwd, sig, r):
-        return price_nmd_floor(balance_profile, fwd, sig, r, strike)["floor_value"]
+    def cost(shock, params):
+        return price_nmd_floor(balance_profile, params, deposit_params, floor_rate, shock)["floor_value"]
 
-    base = floor_val(forward_rates, sigma_n, r0)
+    vol_up = {**rate_params, "sigma_r": rate_params["sigma_r"] + bump / np.sqrt(12)}
+    vol_down = {**rate_params, "sigma_r": rate_params["sigma_r"] - bump / np.sqrt(12)}
 
-    # Delta: bump forward rates and discount rate together
-    fwd_up   = forward_rates + bump_r
-    fwd_dn   = forward_rates - bump_r
-    delta = (floor_val(fwd_up, sigma_n, r0 + bump_r) -
-             floor_val(fwd_dn, sigma_n, r0 - bump_r)) / (2 * bump_r) * 0.0001
+    rows = {}
+    for shock in shocks:
+        value = cost(shock, rate_params)
+        rows[f"{shock * 10000:+.0f}" if shock != 0 else "0"] = {
+            "market_rate": rate_params["r0"] + shock,
+            "floor_value": value,
+            "pct_of_core": value / balance_profile[0],
+            "delta_per_bp": (cost(shock + bump, rate_params) - cost(shock - bump, rate_params)) / 2,
+            "vega_per_bp": (cost(shock, vol_up) - cost(shock, vol_down)) / 2
+        }
 
-    # Vega: bump sigma
-    vega = (floor_val(forward_rates, sigma_n + bump_sigma, r0) -
-            floor_val(forward_rates, sigma_n - bump_sigma, r0)) / (2 * bump_sigma) * 0.0001
-
-    return {
-        "delta_per_bps": float(delta),
-        "vega_per_bps": float(vega),
-        "delta_pct": float(delta / base) if base > 0 else 0.0,
-        "vega_pct": float(vega / base) if base > 0 else 0.0
-    }
+    return pd.DataFrame(rows).T.rename_axis("shift_bps")

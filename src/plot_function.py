@@ -605,103 +605,101 @@ def plot_economic_theory_results(
 
 # Plot NMD Floor valuation
 def plot_floor_results(
-    bal_profile: dict,
-    floor_result: dict,
-    floor_result_atm: dict,
-    forward_rates: np.ndarray,
-    vol_info: dict,
-    deposit_rate: pd.Series
+    balance_profile: np.ndarray,
+    rate_params: dict,
+    deposit_params: dict,
+    floor_rate: float,
+    floor_table: pd.DataFrame
 ) -> None:
 
     """
-    Visualise NMD floor valuation results across four panels.
+    Visualise NMD floor valuation results across two panels.
 
     Description:
-        Panel 1 — Floorlet values per period (zero-strike vs ATM).
-        Panel 2 — Floor value vs strike sensitivity.
+        Panel 1 — Long-run deposit rate against the market rate, with and without the floor.
+        Panel 2 — Cost of the floor against the level of the market rate, scenarios marked.
 
     Args:
-        bal_profile (dict)              : Input from runoff profile.
-        floor_result (dict)             : Output from price_nmd_floor() at K=0.
-        floor_result_atm (dict)         : Output from price_nmd_floor() at K=d0.
-        forward_rates (np.ndarray)      : Forward rates per period.
-        vol_info (dict)                 : Input from dynamics model.
-        deposit_rate (pd.Series)        : Input from dynamics model.
+        balance_profile (np.ndarray)    : Core balance at start of each month (MB).
+        rate_params (dict)              : Rate parameters from calibrate_all().
+        deposit_params (dict)           : Deposit rate parameters from calibrate_all().
+        floor_rate (float)              : Minimum client deposit rate.
+        floor_table (pd.DataFrame)      : Output from build_floor_table().
 
     Returns:
-        None. Displays matplotlib figure.
+        Figure: Showing figure from matplotlib.
     """
 
-    fig, axes = plt.subplots(2, 1, figsize = (7, 10))
-    fig.suptitle("NMD Floor — Floorlet Valuation", fontsize = 14, fontweight = "bold")
-    months = np.arange(1, 61)
+    fig, axes = plt.subplots(1, 2, figsize = (14, 6))
+    fig.suptitle("NMD Floor", fontsize = 14, fontweight = "bold")
+    beta, g, r0 = deposit_params["beta"], deposit_params["g"], rate_params["r0"]
+    strike = (floor_rate + g) / beta
+    grid = np.linspace(0.005, r0 + 0.005, 60)
 
-    # Panel 1: Floorlet values per period
+    # Panel 1: Deposit rate and the floor
     ax = axes[0]
-    ax.bar(
-        months, floor_result["floorlet_values"],
-        color = "#2563EB", alpha = 0.7, label = f"K: 0% (Floorlet value: {floor_result['floor_value']:,.2f} MB)"
-    )
-    ax.bar(
-        months, floor_result_atm["floorlet_values"],
-        color = "#DC2626", alpha = 0.5, label = f"K: d0 (Floorlet value: {floor_result_atm['floor_value']:,.2f} MB)"
-    )
-    ax.set_title("Floorlet Values per Period")
-    ax.set_xlabel("Month")
-    ax.set_ylabel("Floorlet value (MB)")
-    ax.legend()
+    equilibrium = beta * grid - g
+    paid = np.maximum(equilibrium, floor_rate)
+    ax.plot(grid * 100, paid * 100, color = "#2563EB", linewidth = 2.0, label = "Rate paid (With floor)")
+    ax.plot(grid * 100, equilibrium * 100, color = "#64748B", linewidth = 1.5, linestyle = "--", label = "Model rate (No floor)")
+    ax.fill_between(grid * 100, equilibrium * 100, paid * 100, color = "#DC2626", alpha = 0.2, label = "Extra cost to the bank")
+    ax.axvline(strike * 100, color = "#DC2626", linewidth = 1.0, linestyle = ":", label = f"Strike: {strike:.2%}")
+    ax.axvline(r0 * 100, color = "#16A34A", linewidth = 1.0, linestyle = ":", label = f"Current rate: {r0:.2%}")
+    ax.set_title("Long-Run Deposit Rate")
+    ax.set_xlabel("Market rate (%)")
+    ax.set_ylabel("Deposit rate (%)")
+    ax.legend(loc = "upper left")
 
-    # Panel 2: Floor value vs strike
+    # Panel 2: Cost against the rate level
     ax = axes[1]
-    strikes = np.linspace(0.0, vol_info["r0"], 30)
-    floor_vals = [
-        price_nmd_floor(
-            bal_profile["balance_profile"],
-            forward_rates,
-            vol_info["sigma_n"],
-            vol_info["r0"],
-            K
-        )["floor_value"]
-        for K in strikes
+    cost = [
+        price_nmd_floor(balance_profile, rate_params, deposit_params, floor_rate, r - r0)["floor_value"]
+        for r in grid
     ]
-    ax.plot(
-        strikes * 100, floor_vals,
-        color = "#2563EB", linewidth = 1.5
-    )
-    ax.axvline(0, color = "grey", linewidth = 0.5, linestyle = "--", label = "K: 0% (Zero-floor)")
-    ax.axvline(float(deposit_rate.iloc[-1]) * 100, color = "#DC2626", linewidth = 0.5, linestyle = "--", label = "K: d0 (Current deposit rate)")
-    ax.set_title("Floor Value and Strike")
-    ax.set_xlabel("Strike (%)")
-    ax.set_ylabel("Floor value (MB)")
-    ax.legend()
+    ax.plot(grid * 100, cost, color = "#2563EB", linewidth = 2.0)
+    ax.scatter(floor_table["market_rate"] * 100, floor_table["floor_value"], color = "#DC2626", zorder = 5)
+    for shift, row in floor_table.iterrows():
+        ax.annotate(
+            f"{shift} bps: {row['floor_value']:.1f} MB", (row["market_rate"] * 100, row["floor_value"]),
+            xytext = (4, 10), textcoords = "offset points", fontsize = 9
+        )
+    ax.axvline(strike * 100, color = "#DC2626", linewidth = 1.0, linestyle = ":")
+    ax.set_xlim(right = grid[-1] * 100 + 0.6)
+    ax.set_title("Cost of the Floor")
+    ax.set_xlabel("Market rate (%)")
+    ax.set_ylabel("Present value of cost (MB)")
 
     plt.tight_layout()
-    
+
     return plt.show()
 
 # Plot visualise caterpillar
 def plot_caterpillar_results(
     caterpillar: dict,
-    opt_result: dict,
-    yield_curve: pd.DataFrame
+    grid: pd.DataFrame,
+    hedge_effect: pd.DataFrame,
+    wal_base: float,
+    wal_stress: float
 ) -> None:
 
     """
     Visualise caterpillar structural hedge results across four panels.
 
     Description:
-        Panel 1 — Tranche schedule: balance per tranche with duration bar.
-        Panel 2 — Duration grid: feasible configurations by tenor and n_tranches.
-        Panel 3 — Yield curve: current yield curve with target tenor marked.
-        Panel 4 — NII sensitivity: ΔNII per rate shock scenario.
+        Panel 1 — Tranche schedule: remaining maturity and locked yield per tranche.
+        Panel 2 — Average maturity per candidate tenor against the liability WAL.
+        Panel 3 — Change in economic value of core with and without the hedge.
+        Panel 4 — Change in annual NII as the tranches roll.
 
     Args:
-        caterpillar (dict)          : Output from build_caterpillar() — best config.
-        opt_result (dict)           : Output from optimise_caterpillar().
-        yield_curve (pd.DataFrame)  : Output from build_yield_curve().
+        caterpillar (dict)              : Output from build_caterpillar() for the chosen tenor.
+        grid (pd.DataFrame)             : Candidate grid from select_caterpillar().
+        hedge_effect (pd.DataFrame)     : Output from compute_hedge_effect().
+        wal_base (float)                : Base WAL of the core deposit (years).
+        wal_stress (float)              : WAL of the core deposit under macro stress (years).
 
     Returns:
-        None. Displays matplotlib figure.
+        Figure: Showing figure from matplotlib.
     """
 
     fig, axes = plt.subplots(2, 2, figsize = (14, 10))
@@ -709,100 +707,60 @@ def plot_caterpillar_results(
 
     # Panel 1: Tranche schedule
     ax = axes[0, 0]
-    sched = caterpillar["schedule"]
-    bars = ax.barh(
-        sched["tranche"], sched["duration_yr"],
-        color = "#2563EB", alpha = 0.8
-    )
+    sched = caterpillar["schedule"].iloc[::-1]
+    bars = ax.barh(sched.index, sched["remaining_years"], color = "#2563EB", alpha = 0.8)
+    ax.bar_label(bars, labels = [f"{y:.2%}" for y in sched["yield"]], padding = 4)
     ax.axvline(
-        caterpillar["wal_liability"],
-        color = "#DC2626", linewidth = 1.5, label = f"WAL:{caterpillar['wal_liability']:.2f} years"
+        caterpillar["avg_maturity"], color = "#16A34A", linewidth = 1.5, linestyle = "--",
+        label = f"Average: {caterpillar['avg_maturity']:.2f} years"
     )
-    ax.axvline(
-        caterpillar["avg_duration"],
-        color = "#16A34A", linewidth = 1.5, linestyle = "--", label = f"Average duration: {caterpillar['avg_duration']:.2f} years"
-    )
-    for bar, row in zip(bars, sched.itertuples()):
-        ax.text(
-            bar.get_width() + 0.05, bar.get_y() + bar.get_height() / 2,
-            f"{row.balance_mb:,.0f} MB {row.yield_pct:.2f}%",
-            va = "center"
-        )
-    ax.set_title(f"Tranche Schedule")
-    ax.set_xlabel("Duration (years)")
-    ax.legend()
+    ax.set_xlim(0, caterpillar["tenor"] * 1.15)
+    ax.set_title(f"Tranche Schedule ({caterpillar['tranche_size']:,.0f} MB each)")
+    ax.set_xlabel("Remaining maturity (years)")
+    ax.legend(loc = "lower right")
 
-    # Panel 2: Duration gap grid
+    # Panel 2: Tenor selection
     ax = axes[0, 1]
-    grid = opt_result["grid"]
-    for _, row in grid.iterrows():
-        color = "#16A34A" if row["feasible"] else "#9A9A9A"
-        ax.scatter(
-            row["n_tranches"], row["tenor"], s = row["yield_pct"] * 30,
-            color = color, alpha = 0.8
-        )
-        ax.text(
-            row["n_tranches"] + 0.05, row["tenor"],
-            f"{row['yield_pct']:.2f}%", va = "center"
-        )
-    ax.scatter([], [], color = "#16A34A", label = "Feasible")
-    ax.scatter([], [], color = "#9A9A9A", label = "Infeasible")
-    yticks = sorted(opt_result["grid"]["tenor"].unique())
-    ax.set_yticks(yticks)
-    ax.set_yticklabels([str(int(y)) for y in yticks])
-    ax.set_title("Configuration Grid Yield")
-    ax.set_xlabel("N Tranches")
-    ax.set_ylabel("Tenor (years)")
-    ax.legend()
+    colors = ["#16A34A" if t == caterpillar["tenor"] else "#CBD5E1" for t in grid.index]
+    bars = ax.bar(grid.index.astype(str), grid["avg_maturity"], color = colors)
+    ax.bar_label(bars, fmt = "%.1f", label_type = "center")
+    ax.axhline(wal_base, color = "#2563EB", linewidth = 1.5, label = f"WAL base: {wal_base:.2f} years")
+    ax.axhline(wal_stress, color = "#DC2626", linewidth = 1.5, linestyle = "--", label = f"WAL stress: {wal_stress:.2f} years")
+    ax.set_title("Average Maturity per Tenor")
+    ax.set_xlabel("Tenor = number of tranches (years)")
+    ax.set_ylabel("Average remaining maturity (years)")
+    ax.legend(loc = "upper left")
 
-    # Panel 3: Yield curve
+    # Panel 3: Hedge effect
     ax = axes[1, 0]
-    tenors_plot = [0.25, 0.5, 1, 2, 3, 5, 10]
-    current_yields = yield_curve.iloc[-1].values
-    ax.plot(
-        tenors_plot, current_yields * 100,
-        color = "#2563EB", linewidth = 1.5, marker = "o", markersize = 5
-    )
-    ax.axvline(
-        caterpillar["target_tenor"],
-        color = "#16A34A", linewidth = 1.5, linestyle = "--",
-        label = f"Target tenor: {caterpillar['target_tenor']} years"
-    ) 
-    ax.axvline(
-        caterpillar["wal_liability"],
-        color = "#DC2626", linewidth = 1.5,
-        label = f"WAL: {caterpillar['wal_liability']:.2f} years"
-    )
-    ax.set_title("Current Yield Curve")
-    ax.set_xlabel("Tenor (years)")
-    ax.set_ylabel("Yield (%)")
-    ax.legend()
+    x = np.arange(len(hedge_effect))
+    for offset, col, color, label in [
+        (-0.2, "deposit_gain", "#CBD5E1", "Unhedged"),
+        (0.2, "net", "#16A34A", "Hedged")
+    ]:
+        bars = ax.bar(x + offset, hedge_effect[col], 0.4, color = color, label = label)
+        ax.bar_label(bars, fmt = "%+.0f", padding = 3)
+    ax.axhline(0, color = "grey", linewidth = 0.8)
+    ax.margins(y = 0.15)
+    ax.set_xticks(x)
+    ax.set_xticklabels(hedge_effect.index)
+    ax.set_title("Change in Economic Value of Core")
+    ax.set_ylabel("ΔEVE (MB)")
+    ax.legend(loc = "upper right")
 
     # Panel 4: NII sensitivity
     ax = axes[1, 1]
-    sensitivity = caterpillar["nii_sensitivity"]
-    scenarios = list(sensitivity.keys())
-    y1_vals = [v["delta_nii_year1_mb"] for v in sensitivity.values()]
-    full_vals = [v["delta_nii_fullroll_mb"] for v in sensitivity.values()]
-    x = np.arange(len(scenarios))
-    ax.bar(
-        x - 0.2, y1_vals, 0.4, label = "Year 1 (1 Tranche reprices)",
-           color = "#2563EB", alpha = 0.8
-    )
-    ax.bar(
-        x + 0.2, full_vals, 0.4, label = "Fully rolled (all tranches)",
-           color = "#DC2626", alpha = 0.8
-    )
-    ax.axhline(0, color = "grey", linewidth = 0.5)
-    ax.set_title("NII Sensitivity for Rate Scenario")
-    ax.set_xlabel("Rate shock")
+    nii = caterpillar["nii_sensitivity"]
+    for col, color, style in zip(nii.columns, ["#DC2626", "#DC2626", "#2563EB", "#2563EB"], ["-", "--", "--", "-"]):
+        ax.plot(nii.index, nii[col], color = color, linestyle = style, linewidth = 1.8, marker = "o", markersize = 4, label = col)
+    ax.axhline(0, color = "grey", linewidth = 0.8)
+    ax.set_title("Change in Annual NII as Tranches Roll")
+    ax.set_xlabel("Years after the shock")
     ax.set_ylabel("ΔNII (MB)")
-    ax.set_xticks(x)
-    ax.set_xticklabels(scenarios)
-    ax.legend()
+    ax.legend(loc = "upper left")
 
     plt.tight_layout()
-    
+
     return plt.show()
 
 # Plot visualise wealth allocation
