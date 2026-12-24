@@ -305,6 +305,8 @@ The same profile is rebuilt under the NB02 macro stress (repo rate +150 bps, une
 
 Under stress the core balance leaves faster and its average life shortens by about nine months, which matters when long-dated assets are funded with it. The stressed levels lie above the range observed in the sample, so the result extrapolates the estimated sensitivities.
 
+**Limitation:** The WAL depends mainly on the 5-year horizon. The 69.8% of the core balance still on book after 60 months is slotted at 5 years and contributes 3.49 of the 4.18 years (about 83%). A different horizon would change the WAL, and with it the tenor of the structural hedge in NB08.
+
 <p align="center">
 <img width="1380" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/05_runoff_profile.png" />
 </p>
