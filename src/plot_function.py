@@ -765,207 +765,175 @@ def plot_caterpillar_results(
 
 # Plot visualise wealth allocation
 def plot_allocation_results(
-    alloc_result: dict,
-    sensitivity_table: pd.DataFrame,
-    yields: dict,
-    deposit_rate: pd.Series
+    allocation: pd.Series,
+    yields: pd.Series,
+    deposit_rate: float,
+    tradeoff: pd.DataFrame,
+    delta_eve: pd.Series,
+    delta_eve_unhedged: pd.Series
 ) -> None:
 
     """
     Visualise wealth allocation results across four panels.
 
     Description:
-        Panel 1 — Optimal allocation: pie chart of weights.
-        Panel 2 — NII breakdown: bar chart by strategy.
-        Panel 3 — Sensitivity: NII vs EVE limit tradeoff.
-        Panel 4 — Yield comparison: strategy yields vs deposit rate.
+        Panel 1 — Allocation: MB and share per strategy.
+        Panel 2 — Net interest income per strategy after the deposit rate.
+        Panel 3 — Income against the worst change in EVE for different hedge sizes.
+        Panel 4 — Change in EVE per scenario, with and without the caterpillar.
 
     Args:
-        alloc_result (dict)                 : Output from optimise_allocation().
-        sensitivity_table (pd.DataFrame)    : Output from allocation_sensitivity().
-        yields (dict)                       : Output from get_strategy_yields().
-        deposit_rate(pd.Series)             : Latest deposit rate.
+        allocation (pd.Series)              : MB per strategy.
+        yields (pd.Series)                  : Yield per strategy.
+        deposit_rate (float)                : Current client deposit rate.
+        tradeoff (pd.DataFrame)             : Output from build_hedge_tradeoff().
+        delta_eve (pd.Series)               : Change in EVE per scenario of the optimal allocation.
+        delta_eve_unhedged (pd.Series)      : Change in EVE per scenario without the caterpillar.
 
     Returns:
-        None. Displays matplotlib figure.
+        Figure: Showing figure from matplotlib.
     """
 
+    colors = ["#2563EB", "#F59E0B", "#16A34A"]
+    labels = [name.capitalize() for name in allocation.index]
     fig, axes = plt.subplots(2, 2, figsize = (14, 10))
-    fig.suptitle("Wealth Allocation Model", fontsize = 14, fontweight = "bold")
+    fig.suptitle("Wealth Allocation", fontsize = 14, fontweight = "bold")
 
-    w = alloc_result["weights"]
-    nb = alloc_result["notional_mb"]
-    nii_b = alloc_result["nii_breakdown"]
-
-    # Panel 1: Allocation pie
+    # Panel 1: Allocation
     ax = axes[0, 0]
-    labels = [
-        f"Caterpillar\n{w['cat']:.2%} ({nb['cat']:,.2f} MB)",
-        f"Floating\n{w['float']:.2%} ({nb['float']:,.2f} MB)",
-        f"Liquidity Buffer\n{w['liq']:.2%} ({nb['liq']:,.2f} MB)"
-    ]
-    sizes = [w["cat"], w["float"], w["liq"]]
-    colors = ["#2563EB", "#16A34A", "#F59E0B"]
-    explode = (0.03, 0.03, 0.03)
-    ax.pie(
-        sizes,
-        labels = labels,
-        colors = colors, explode = explode,
-        autopct = "%1.2f%%", startangle = 90
-    )
-    ax.set_title(
-        f"Optimal Allocation | NII = {alloc_result['nii_annual']:,.2f} MB"
-    )
+    bars = ax.bar(labels, allocation, color = colors, alpha = 0.85)
+    ax.bar_label(bars, labels = [f"{v:,.0f} MB ({v / allocation.sum():.1%})" for v in allocation], padding = 3)
+    ax.margins(y = 0.12)
+    ax.set_title("Optimal Allocation")
+    ax.set_ylabel("MB")
 
-    # Panel 2: NII breakdown
+    # Panel 2: Net interest income per strategy
     ax = axes[0, 1]
-    strategies = ["Caterpillar", "Floating", "Liquidity"]
-    nii_vals = [nii_b["cat"], nii_b["float"], nii_b["liq"]]
-    bars = ax.bar(
-        strategies, nii_vals,
-        color = ["#2563EB", "#16A34A", "#F59E0B"], alpha = 0.8
+    income = allocation * (yields[allocation.index] - deposit_rate)
+    bars = ax.bar(labels, income, color = colors, alpha = 0.85)
+    ax.bar_label(
+        bars, padding = 3,
+        labels = [f"{v:,.1f} MB (yield {yields[name]:.2%})" for name, v in income.items()]
     )
-    for bar, val in zip(bars, nii_vals):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 0.3,
-            f"{val:,.2f} MB", ha = "center", va = "bottom"
-        )
-    ax.set_title("NII Breakdown per Strategy")
-    ax.set_ylabel("NII (MB)")
+    ax.margins(y = 0.12)
+    ax.set_title(f"Net Interest Income per Year (Total: {income.sum():,.0f} MB)")
+    ax.set_ylabel("MB")
 
-    # Panel 3: NII vs EVE limit sensitivity
+    # Panel 3: Trade-off
     ax = axes[1, 0]
-    st = sensitivity_table.reset_index()
-    ax2 = ax.twinx()
-    ax.plot(
-        st["eve_limit_mb"], st["nii_annual_mb"],
-        color = "#2563EB", linewidth = 2, marker = "o", label = "NII (MB)"
-    )
-    ax2.plot(
-        st["eve_limit_mb"], st["w_cat"],
-        color = "#DC2626", linewidth = 1.5, linestyle = "--", label = "Weights Caterpillar (%)"
-    )
-    ax.set_title("NII vs EVE Limit Tradeoff")
-    ax.set_xlabel("EVE Limit (MB)")
-    ax.set_ylabel("NII (MB)")
-    ax2.set_ylabel("Caterpillar weight (%)")
-    lines1, lbl1 = ax.get_legend_handles_labels()
-    lines2, lbl2 = ax2.get_legend_handles_labels()
-    ax.legend(lines1 + lines2, lbl1 + lbl2)
+    ax.plot(tradeoff["worst_delta_eve"], tradeoff["nii_net"], color = "#2563EB", linewidth = 1.5, marker = "o")
+    for share, row in tradeoff.iterrows():
+        ax.annotate(
+            f"{share:.0%}", (row["worst_delta_eve"], row["nii_net"]),
+            xytext = (-8, 8), textcoords = "offset points", ha = "right", fontsize = 9
+        )
+    ax.margins(x = 0.1, y = 0.12)
+    ax.set_title("Income and Risk by Hedge Size (Caterpillar as % of Core)")
+    ax.set_xlabel("Worst change in EVE (MB)")
+    ax.set_ylabel("Net interest income (MB per year)")
 
-    # Panel 4: Yield comparison
+    # Panel 4: Change in EVE per scenario
     ax = axes[1, 1]
-    yc = yields["yield_curve"]
-    tenor_vals = [0.25, 0.5, 1, 2, 3, 5, 10]
-    ax.plot(
-        tenor_vals, yc.values * 100,
-        color = "#2563EB", linewidth = 1.5, marker = "o", label = "Yield curve"
-    )
-    ax.axhline(
-        yields["cat"] * 100, color = "#2563EB",
-        linewidth = 0.5, linestyle = "--",
-        label = f"Caterpillar yield: {yields['cat']:.2%}"
-    )
-    ax.axhline(
-        yields["float"] * 100, color = "#16A34A",
-        linewidth = 0.5, linestyle = "--",
-        label = f"Floating yield: {yields['float']:.2%}"
-    )
-    ax.axhline(
-        float(deposit_rate.iloc[-1]) * 100, color = "#DC2626",
-        linewidth = 1.0, linestyle = "--",
-        label = f"Deposit rate: {float(deposit_rate.iloc[-1]):.2%}"
-    )
-    ax.set_title("Strategy Yields and Deposit Rate")
-    ax.set_xlabel("Tenor (years)")
-    ax.set_ylabel("Yield (%)")
-    ax.legend()
+    y = np.arange(len(delta_eve))
+    for offset, values, color, label in [
+        (-0.2, delta_eve_unhedged, "#CBD5E1", "Without caterpillar"),
+        (0.2, delta_eve, "#2563EB", "Optimal allocation")
+    ]:
+        bars = ax.barh(y + offset, values, 0.4, color = color, label = label)
+        ax.bar_label(bars, fmt = "%+.0f", padding = 3, fontsize = 9)
+    ax.axvline(0, color = "grey", linewidth = 0.8)
+    ax.margins(x = 0.12)
+    ax.set_yticks(y)
+    ax.set_yticklabels(delta_eve.index)
+    ax.invert_yaxis()
+    ax.set_title("Change in EVE per Scenario")
+    ax.set_xlabel("ΔEVE (MB)")
+    ax.legend(loc = "lower right")
 
     plt.tight_layout()
-    
+
     return plt.show()
 
-# Plot visualise IRRBB Integration
+# Plot visualise IRRBB report
 def plot_irrbb_results(
-    report: dict,
-    nb05: dict,
-    nb06: dict
+    eve_table: pd.DataFrame,
+    nii_table: pd.DataFrame,
+    gap_table: pd.DataFrame
 ) -> None:
 
     """
-    Visualise IRRBB integration results across four panels.
+    Visualise the IRRBB report across three panels.
 
     Description:
-        Panel 1 — Repricing gap: balance distribution across IRRBB buckets.
-        Panel 2 — EVE sensitivity: bar chart per rate shock scenario.
-        Panel 3 — NII sensitivity: ΔNII year 1 vs fully rolled.
+        Panel 1 — Change in EVE per scenario under base and stressed runoff.
+        Panel 2 — Change in annual NII per year after a parallel shock.
+        Panel 3 — Assets and deposits per repricing bucket with the cumulative gap.
 
     Args:
-        report (dict) : Output from build_irrbb_report().
-        nb05   (dict) : Output from reproduce_nb05().
-        nb06   (dict) : Output from reproduce_nb06().
+        eve_table (pd.DataFrame)    : Change in EVE with columns base_runoff and stress_runoff.
+        nii_table (pd.DataFrame)    : Output from build_nii_table().
+        gap_table (pd.DataFrame)    : Output from build_repricing_gap().
 
     Returns:
-        None. Displays matplotlib figure.
+        Figure: Showing figure from matplotlib.
     """
 
     fig = plt.figure(figsize = (14, 10))
-    fig.suptitle("IRRBB Integration Report", fontsize = 14, fontweight = "bold")
+    gs = GridSpec(2, 2, figure = fig)
+    fig.suptitle("IRRBB Report", fontsize = 14, fontweight = "bold")
 
-    gs = fig.add_gridspec(2, 2)
-    ax1 = fig.add_subplot(gs[0, :])
-    ax2 = fig.add_subplot(gs[1, 0])
-    ax3 = fig.add_subplot(gs[1, 1])
+    # Panel 1: Change in EVE
+    ax = fig.add_subplot(gs[0, 0])
+    y = np.arange(len(eve_table))
+    for offset, col, color, label in [
+        (-0.2, "base_runoff", "#2563EB", "Base runoff"),
+        (0.2, "stress_runoff", "#DC2626", "Stressed runoff")
+    ]:
+        bars = ax.barh(y + offset, eve_table[col], 0.4, color = color, alpha = 0.85, label = label)
+        ax.bar_label(bars, fmt = "%+.0f", padding = 3, fontsize = 9)
+    ax.axvline(0, color = "grey", linewidth = 0.8)
+    ax.margins(x = 0.12)
+    ax.set_yticks(y)
+    ax.set_yticklabels(eve_table.index)
+    ax.invert_yaxis()
+    ax.set_title("Change in EVE per Scenario")
+    ax.set_xlabel("ΔEVE (MB)")
+    ax.legend(loc = "best")
 
-    # Panel 1: Repricing gap
-    ax = ax1
-    gap = report["repricing_gap"].reset_index()
-    colors = ["#DC2626"] + ["#2563EB"] * (len(gap) - 1)
-    bars = ax.bar(
-        gap["bucket"],gap["balance_mb"],
-        color = colors, alpha = 0.8
-    )
-    for bar, val in zip(bars, gap["balance_mb"]):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2, bar.get_height() + 5,
-            f"{val:,.0f}", ha = "center", va = "bottom"
+    # Panel 2: Change in NII
+    ax = fig.add_subplot(gs[0, 1])
+    shocks = nii_table.index.get_level_values("shock").unique()
+    for offset, shock, color in zip([-0.2, 0.2], shocks, ["#DC2626", "#2563EB"]):
+        net = nii_table.loc[shock, "net"]
+        bars = ax.bar(net.index + offset, net, 0.4, color = color, alpha = 0.85, label = shock)
+        ax.bar_label(bars, fmt = "%+.0f", padding = 3)
+    ax.axhline(0, color = "grey", linewidth = 0.8)
+    ax.margins(y = 0.15)
+    ax.set_xticks(net.index)
+    ax.set_xticklabels([f"Year {k}" for k in net.index])
+    ax.set_title("Change in Net Interest Income")
+    ax.set_ylabel("ΔNII (MB per year)")
+    ax.legend(loc = "upper left")
+
+    # Panel 3: Repricing gap
+    ax = fig.add_subplot(gs[1, :])
+    x = np.arange(len(gap_table))
+    ax.bar(x, gap_table["assets"], color = "#2563EB", alpha = 0.8, label = "Assets")
+    ax.bar(x, -gap_table["deposits"], color = "#F59E0B", alpha = 0.8, label = "Deposits")
+    ax.plot(x, gap_table["cumulative_gap"], color = "#1E293B", linewidth = 1.8, marker = "o", label = "Cumulative gap")
+    for i, value in enumerate(gap_table["cumulative_gap"].round(0) + 0.0):
+        ax.annotate(
+            f"{value:,.0f}", (i, value), xytext = (0, 11), textcoords = "offset points", fontsize = 9,
+            ha = "center", bbox = {"facecolor": "white", "edgecolor": "none", "alpha": 0.8, "pad": 1}
         )
-    ax.set_title("IRRBB Repricing Gap (MB)")
-    ax.set_ylabel("Balance (MB)")
-
-    # Panel 2: EVE sensitivity
-    ax = ax2
-    eve_t = report["eve_table"].reset_index()
-    colors2 = ["#2563EB" if s == "Base" else ("#DC2626" if float(v.replace("%","")) < 0 else "#16A34A")
-               for s, v in zip(eve_t["scenario"], eve_t["ΔEVE (%)"].fillna("0%"))]
-    ax.bar(
-        eve_t["scenario"], eve_t["EVE (MB)"],
-        color = colors2, alpha = 0.8
-    )
-    ax.axhline(nb06["eve_base"], color = "grey", linewidth = 0.5, linestyle = "--")
-    ax.set_title("EVE per Rate Scenario (MB)")
-    ax.set_ylabel("EVE (MB)")
-
-    # Panel 3: NII sensitivity
-    ax = ax3
-    nii_t = report["nii_table"].reset_index()
-    x = np.arange(len(nii_t))
-    ax.bar(
-        x - 0.2, nii_t["ΔNII year 1 (MB)"], 0.4,
-        label = "Year 1", color = "#2563EB", alpha = 0.8
-    )
-    ax.bar(
-        x + 0.2, nii_t["ΔNII fully rolled (MB)"], 0.4,
-        label = "Fully rolled", color = "#DC2626", alpha = 0.8
-    )
-    ax.axhline(0, color = "grey", linewidth = 0.5)
-    ax.set_title("NII Sensitivity per Scenario (MB)")
-    ax.set_ylabel("ΔNII (MB)")
+    ax.axhline(0, color = "grey", linewidth = 0.8)
+    ax.margins(y = 0.1)
     ax.set_xticks(x)
-    ax.set_xticklabels(nii_t["scenario"])
-    ax.legend()
-    
+    ax.set_xticklabels(gap_table.index)
+    ax.set_title("Repricing Gap")
+    ax.set_ylabel("MB")
+    ax.legend(loc = "lower center", ncol = 3)
+
     plt.tight_layout()
-    
+
     return plt.show()

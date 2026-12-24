@@ -1,328 +1,242 @@
-
 import numpy as np
 import pandas as pd
-import warnings
 
-from scipy.optimize import minimize
+from scipy.optimize import linprog
 
-warnings.simplefilter(action = "ignore", category = pd.errors.PerformanceWarning)
+from src.rate_scenarios import compute_value_change
 
-# Optimal wealth allocation
-def optimise_allocation(
-    core_balance: float,
-    yields: dict,
-    dur_cat: float,
-    dur_float: float,
-    dur_liq: float,
-    rate_shock: float,
-    eve_limit_pct: float,
-    min_liq_pct: float,
-    n_starts: int = 10
-) -> dict:
-
-    """
-    Find optimal allocation across three strategies to maximise NII.
-
-    Description:
-        Solves:
-            Maximise   NII = Σ(w_i x y_i) x core_balance
-            Subject to Σw_i = 1
-                       ΔEVE = Σ(w_i x dur_i) x core x shock ≤ eve_limit
-                       w_liq ≥ min_liq_pct
-                       w_i ≥ 0
-
-        ΔEVE approximation uses linear duration sensitivity:
-            ΔEVE ≈ −Σ(w_i x dur_i x core x shock)
-
-        Uses multiple random starting points for global stability.
-
-    Args:
-        core_balance (float)    : Core balance in MB.
-        yields (dict)           : Output from get_strategy_yields().
-        dur_cat (float)         : Duration of caterpillar strategy (years).
-        dur_float (float)       : Duration of floating strategy (years).
-        dur_liq (float)         : Duration of liquidity buffer (years).
-        rate_shock (float)      : Rate shock for ΔEVE calculation (decimal).
-        eve_limit_pct (float)   : Max ΔEVE as % of core balance.
-        min_liq_pct (float)     : Minimum liquidity buffer weight.
-        n_starts (int)          : Number of random starting points (Default: 10).
-
-    Returns:
-        dict: {
-            "weights"       : dict  — {cat, float, liq} optimal weights,
-            "notional_mb"   : dict  — MB allocated per strategy,
-            "nii_annual"    : float — annual NII (MB),
-            "delta_eve"     : float — approximate ΔEVE (MB),
-            "eve_limit"     : float — EVE limit used (MB),
-            "nii_breakdown" : dict  — NII contribution per strategy,
-            "converged"     : bool  — whether any starting point converged
-        }
-    """
-
-    y = np.array([yields["cat"], yields["float"], yields["liq"]])
-    dur = np.array([dur_cat, dur_float, dur_liq])
-    eve_limit = eve_limit_pct * core_balance
-
-    def neg_nii(w):
-        return -float(np.dot(w, y) * core_balance)
-
-    def delta_eve_fn(w):
-        return float(np.dot(w, dur) * core_balance * rate_shock)
-
-    constraints = [
-        {"type": "eq", "fun": lambda w: np.sum(w) - 1},
-        {"type": "ineq", "fun": lambda w: eve_limit - delta_eve_fn(w)},
-        {"type": "ineq", "fun": lambda w: w[2] - min_liq_pct}
-    ]
-    bounds = [(0.0, 1.0)] * 3
-
-    best_nii = -np.inf
-    best_w = None
-    converged = False
-    rng = np.random.default_rng(42)
-
-    for _ in range(n_starts):
-        w0 = rng.dirichlet([1, 1, 1])
-        w0[2] = max(w0[2], min_liq_pct)
-        w0 /= w0.sum()
-        result = minimize(
-            neg_nii,
-            x0 = w0,
-            method = "SLSQP",
-            bounds = bounds, constraints = constraints,
-            options = {"ftol": 1e-14, "maxiter": 3000}
-        )
-        nii = -result.fun
-        if result.success and nii > best_nii:
-            best_nii = nii
-            best_w = result.x.copy()
-            converged = True
-
-    if best_w is None:
-        best_w = np.array([1 - min_liq_pct, 0.0, min_liq_pct])
-
-    w_cat, w_float, w_liq = best_w
-    notional = {k: v*core_balance for k, v in zip(["cat","float","liq"], best_w)}
-
-    return {
-        "weights": {"cat": float(w_cat), "float": float(w_float), "liq": float(w_liq)},
-        "notional_mb": notional,
-        "nii_annual": float(best_nii),
-        "delta_eve": float(delta_eve_fn(best_w)),
-        "eve_limit": float(eve_limit),
-        "nii_breakdown": {
-            "cat": float(w_cat * yields["cat"] * core_balance),
-            "float": float(w_float * yields["float"] * core_balance),
-            "liq": float(w_liq * yields["liq"] * core_balance)
-        },
-        "converged": converged
-    }
-
-# Allocation different limit EVE
-def allocation_sensitivity(
-    core_balance: float,
-    yields: dict,
-    dur_cat: float,
-    dur_float: float,
-    dur_liq: float,
-    rate_shock: float,
-    min_liq_pct: float,
-    eve_limit_range: list
-) -> pd.DataFrame:
-
-    """
-    Show how optimal allocation changes across different EVE limit assumptions.
-
-    Description:
-        Runs optimise_allocation() for each eve_limit_pct in eve_limit_range
-        and summarises the tradeoff between NII and ΔEVE risk.
-        Useful for management to see the NII cost of tighter IRRBB limits.
-
-    Args:
-        core_balance (float)    : Core balance in MB.
-        yields (dict)           : Output from get_strategy_yields().
-        dur_cat (float)         : Caterpillar duration.
-        dur_float (float)       : Floating duration.
-        dur_liq (float)         : Liquidity buffer duration.
-        rate_shock (float)      : Rate shock for ΔEVE.
-        min_liq_pct (float)     : Minimum liquidity weight.
-        eve_limit_range (list)  : List of EVE limit percentages to test.
-
-    Returns:
-        pd.DataFrame: Sensitivity table with allocation and NII per EVE limit.
-    """
-
-    rows = []
-    for pct in eve_limit_range:
-        res = optimise_allocation(
-            core_balance = core_balance, yields = yields,
-            dur_cat = dur_cat, dur_float = dur_float, dur_liq = dur_liq,
-            rate_shock = rate_shock, eve_limit_pct = pct,
-            min_liq_pct = min_liq_pct, n_starts = 5
-        )
-        rows.append(
-            {
-                "eve_limit_pct": f"{pct:.0%}",
-                "eve_limit_mb": round(pct * core_balance, 1),
-                "w_cat": round(res["weights"]["cat"] * 100, 2),
-                "w_float": round(res["weights"]["float"] * 100, 2),
-                "w_liq": round(res["weights"]["liq"] * 100, 2),
-                "nii_annual_mb": round(res["nii_annual"], 2),
-                "delta_eve_mb": round(res["delta_eve"], 2),
-                "converged": res["converged"]
-            }
-        )
-        
-    return pd.DataFrame(rows).set_index("eve_limit_pct")
-
-# LCR
-def compute_lcr(
+# LCR outflow
+def compute_lcr_outflow(
     core_balance: float,
     non_core_balance: float,
-    alloc_result: dict,
-    stable_pct_lcr: float = 0.75,
-    outflow_rate_stable: float = 0.05,
-    outflow_rate_unstable: float = 0.10,
-    outflow_rate_noncash: float = 0.25,
-    hqla_haircut: float = 1.0
+    stable_share: float = 0.75,
+    outflow_stable: float = 0.05,
+    outflow_less_stable: float = 0.10,
+    outflow_non_core: float = 0.25
 ) -> dict:
 
     """
-    Compute Liquidity Coverage Ratio (LCR) from NMD allocation.
+    30-day stressed outflow of the deposits under the Liquidity Coverage Ratio.
 
     Description:
-        LCR = HQLA / Net Cash Outflow (30 days) >= 100%
-
-        HQLA = liquidity buffer x hqla_haircut
-            Assumes liquidity buffer is held as Level 1 HQLA (cash/govt bond).
-
-        Net Cash Outflow = outflow from NMD deposits under 30-day stress:
-            stable retail   : 5% of stable portion
-            unstable retail : 10% of unstable portion
-            non-core/wholesale: 25% of non-core balance
-
-        Dynamic MIN_LIQ = total_outflow / core_balance
-            Replaces the static 15% rule of thumb in optimise_allocation()
-            with an LCR-derived minimum liquidity requirement.
+        outflow = core * [stable_share * 5% + (1 - stable_share) * 10%] + non_core * 25%
+        LCR = liquid assets / outflow, so the liquid assets needed for an LCR of
+        100% equal the outflow. No inflows are recognised.
 
     Args:
         core_balance (float)            : Core balance in MB.
         non_core_balance (float)        : Non-core balance in MB.
-        alloc_result (dict)             : Output from optimise_allocation().
-        stable_pct_lcr (float)          : % of core classified as stable (default: 75%).
-        outflow_rate_stable (float)     : LCR outflow rate for stable retail (default: 5%).
-        outflow_rate_unstable (float)   : LCR outflow rate for unstable retail (default: 10%).
-        outflow_rate_noncash (float)    : LCR outflow rate for non-core (default: 25%).
-        hqla_haircut (float)            : Haircut applied to liquidity buffer as HQLA (default: 1.0).
+        stable_share (float)            : Share of core classified as stable retail (Default: 0.75).
+        outflow_stable (float)          : Outflow rate of stable retail deposits (Default: 0.05).
+        outflow_less_stable (float)     : Outflow rate of less stable retail deposits (Default: 0.10).
+        outflow_non_core (float)        : Outflow rate of non-core deposits (Default: 0.25).
 
     Returns:
         dict: {
-            "hqla"             : float — HQLA value (MB),
-            "outflow_stable"   : float — 30-day outflow from stable deposits,
-            "outflow_unstable" : float — 30-day outflow from unstable deposits,
-            "outflow_noncash"  : float — 30-day outflow from non-core,
-            "total_outflow"    : float — total net cash outflow,
-            "lcr_pct"          : float — LCR in %,
-            "min_liq_dynamic"  : float — LCR-derived minimum liquidity weight,
-            "lcr_pass"         : bool  — True if LCR >= 100%
+            "core"      : float — outflow from core (MB),
+            "non_core"  : float — outflow from non-core (MB),
+            "total"     : float — total outflow (MB)
         }
     """
 
-    hqla = alloc_result["notional_mb"]["liq"] * hqla_haircut
+    core = core_balance * (stable_share * outflow_stable + (1 - stable_share) * outflow_less_stable)
+    non_core = non_core_balance * outflow_non_core
 
-    outflow_stable   = core_balance * stable_pct_lcr * outflow_rate_stable
-    outflow_unstable = core_balance * (1 - stable_pct_lcr) * outflow_rate_unstable
-    outflow_noncash = non_core_balance * outflow_rate_noncash
-    total_outflow = outflow_stable + outflow_unstable + outflow_noncash
-
-    lcr_pct = (hqla / total_outflow * 100) if total_outflow > 0 else float("inf")
-    min_liq_dynamic = total_outflow / core_balance
-
-    return {
-        "hqla": float(hqla),
-        "outflow_stable": float(outflow_stable),
-        "outflow_unstable": float(outflow_unstable),
-        "outflow_noncash": float(outflow_noncash),
-        "total_outflow": float(total_outflow),
-        "lcr_pct": float(lcr_pct),
-        "min_liq_dynamic": float(min_liq_dynamic),
-        "lcr_pass": lcr_pct >= 100.0
-    }
+    return {"core": float(core), "non_core": float(non_core), "total": float(core + non_core)}
 
 # NSFR
 def compute_nsfr(
     core_balance: float,
     non_core_balance: float,
-    alloc_result: dict,
-    asf_factor_stable: float = 0.95,
-    asf_factor_unstable: float = 0.90,
-    asf_factor_noncash: float = 0.50,
-    stable_pct_nsfr: float = 0.75,
-    rsf_factor_cat: float = 0.85,
-    rsf_factor_hqla: float = 0.05
+    allocation: pd.Series,
+    stable_share: float = 0.75,
+    asf_factors: tuple = (0.95, 0.90, 0.50),
+    rsf_factors: dict = None
 ) -> dict:
 
     """
-    Compute Net Stable Funding Ratio (NSFR) from NMD Allocation.
+    Net Stable Funding Ratio of the deposit book.
 
     Description:
-        NSFR = Available Stable Funding (ASF) / Required Stable Funding (RSF) >= 100%
-
-        ASF from NMD deposits:
-            stable retail NMD   : balance x 95%
-            unstable retail NMD : balance x 90%
-            non-core/wholesale  : balance x 50%
-
-        RSF from assets:
-            caterpillar (5Y bond) : notional x 85%  (long-term asset RSF)
-            HQLA / liquidity buf  : notional x 5%   (Level 1 HQLA RSF)
-
-        ASF and RSF factors follow BCBS liquidity standards.
+        NSFR = available stable funding / required stable funding
+        Available: stable retail 95%, less stable retail 90%, non-core 50%.
+        Required: caterpillar 85%, floating 50%, liquidity 5%. The 85% factor
+        treats the caterpillar as loans; government bonds would need far less.
 
     Args:
         core_balance (float)        : Core balance in MB.
         non_core_balance (float)    : Non-core balance in MB.
-        alloc_result (dict)         : Output from optimise_allocation().
-        asf_factor_stable (float)   : ASF factor for stable NMD (default: 95%).
-        asf_factor_unstable (float) : ASF factor for unstable NMD (default: 90%).
-        asf_factor_noncash (float)  : ASF factor for non-core (default: 50%).
-        stable_pct_nsfr (float)     : % of core classified as stable (default: 75%).
-        rsf_factor_cat (float)      : RSF factor for caterpillar bonds (default: 85%).
-        rsf_factor_hqla (float)     : RSF factor for HQLA (default: 5%).
+        allocation (pd.Series)      : MB per strategy (caterpillar, floating, liquidity).
+        stable_share (float)        : Share of core classified as stable retail (Default: 0.75).
+        asf_factors (tuple)         : Factors for stable, less stable and non-core deposits (Default: (0.95, 0.90, 0.50)).
+        rsf_factors (dict)          : Factor per strategy (Default: 0.85 / 0.50 / 0.05).
 
     Returns:
         dict: {
-            "asf_stable"   : float — ASF from stable NMD,
-            "asf_unstable" : float — ASF from unstable NMD,
-            "asf_noncash"  : float — ASF from non-core,
-            "asf_total"    : float — total ASF,
-            "rsf_cat"      : float — RSF from caterpillar,
-            "rsf_hqla"     : float — RSF from liquidity buffer,
-            "rsf_total"    : float — total RSF,
-            "nsfr_pct"     : float — NSFR in %,
-            "nsfr_pass"    : bool  — True if NSFR >= 100%
+            "available" : float — available stable funding (MB),
+            "required"  : float — required stable funding (MB),
+            "ratio"     : float — NSFR
         }
     """
 
-    asf_stable   = core_balance * stable_pct_nsfr * asf_factor_stable
-    asf_unstable = core_balance * (1 - stable_pct_nsfr) * asf_factor_unstable
-    asf_noncash  = non_core_balance * asf_factor_noncash
-    asf_total    = asf_stable + asf_unstable + asf_noncash
+    rsf_factors = rsf_factors or {"caterpillar": 0.85, "floating": 0.50, "liquidity": 0.05}
+    available = (
+        core_balance * (stable_share * asf_factors[0] + (1 - stable_share) * asf_factors[1])
+        + non_core_balance * asf_factors[2]
+    )
+    required = float((allocation * pd.Series(rsf_factors)).sum())
 
-    rsf_cat  = alloc_result["notional_mb"]["cat"] * rsf_factor_cat
-    rsf_hqla = alloc_result["notional_mb"]["liq"] * rsf_factor_hqla
-    rsf_total = rsf_cat + rsf_hqla
+    return {"available": float(available), "required": required, "ratio": float(available / required)}
 
-    nsfr_pct = (asf_total / rsf_total * 100) if rsf_total > 0 else float("inf")
+# Rate sensitivity of each strategy
+def compute_strategy_sensitivity(
+    caterpillar: dict,
+    r0: float,
+    shocks: dict,
+    tenor_floating: float = 0.5,
+    tenor_liquidity: float = 0.25
+) -> pd.DataFrame:
+
+    """
+    Change in value of 1 MB invested in each strategy under each rate scenario.
+
+    Description:
+        The caterpillar is represented by its tranches, one per remaining year.
+        Floating and liquidity assets are represented by one cash flow at their
+        repricing tenor.
+
+    Args:
+        caterpillar (dict)          : Output from build_caterpillar().
+        r0 (float)                  : Current market rate.
+        shocks (dict)               : Output from build_rate_shocks().
+        tenor_floating (float)      : Repricing tenor of floating assets in years (Default: 0.5).
+        tenor_liquidity (float)     : Repricing tenor of liquid assets in years (Default: 0.25).
+
+    Returns:
+        pd.DataFrame: Change in value per MB, index = scenario, one column per strategy.
+    """
+
+    remaining = caterpillar["schedule"]["remaining_years"].values
+
+    return pd.DataFrame(
+        {
+            "caterpillar": compute_value_change(remaining, np.full(len(remaining), 1 / len(remaining)), r0, shocks),
+            "floating": compute_value_change([tenor_floating], np.ones(1), r0, shocks),
+            "liquidity": compute_value_change([tenor_liquidity], np.ones(1), r0, shocks)
+        }
+    )
+
+# Optimal allocation
+def optimise_allocation(
+    yields: pd.Series,
+    deposit_rate: float,
+    core_balance: float,
+    non_core_balance: float,
+    min_liquidity: float,
+    sensitivity: pd.DataFrame,
+    deposit_change: pd.Series,
+    eve_limit: float
+) -> dict:
+
+    """
+    Allocate the whole deposit across three strategies to maximise net interest income.
+
+    Description:
+        Decision variables are the MB invested in each strategy, x_i:
+            Maximise   sum_i x_i * y_i - D * d
+            Subject to sum_i x_i = D                                 (Balance sheet)
+                       x_caterpillar <= core                         (Only core funds long assets)
+                       x_liquidity >= min_liquidity                  (LCR of at least 100%)
+                       change in EVE >= -eve_limit in every scenario
+        where the change in EVE is the change in value of the assets less the
+        change in value of the deposit. Objective and constraints are linear, so
+        the problem is solved exactly by linear programming.
+
+    Args:
+        yields (pd.Series)              : Yield per strategy (caterpillar, floating, liquidity).
+        deposit_rate (float)            : Current client deposit rate.
+        core_balance (float)            : Core balance in MB.
+        non_core_balance (float)        : Non-core balance in MB.
+        min_liquidity (float)           : Minimum liquid assets in MB.
+        sensitivity (pd.DataFrame)      : Output from compute_strategy_sensitivity().
+        deposit_change (pd.Series)      : Change in value of the deposit per scenario (MB).
+        eve_limit (float)               : Largest accepted loss of economic value in MB.
+
+    Returns:
+        dict: {
+            "allocation" : Series — MB per strategy,
+            "nii_net"    : float  — net interest income per year (MB),
+            "delta_eve"  : Series — change in EVE per scenario (MB)
+        }
+    """
+
+    total = core_balance + non_core_balance
+    result = linprog(
+        c = -yields.values,
+        A_ub = -sensitivity[yields.index].values,
+        b_ub = eve_limit - deposit_change.loc[sensitivity.index].values,
+        A_eq = np.ones((1, len(yields))),
+        b_eq = [total],
+        bounds = [(0, core_balance), (0, None), (min_liquidity, None)],
+        method = "highs"
+    )
+    if not result.success:
+        raise RuntimeError(f"No feasible allocation: {result.message}")
+
+    allocation = pd.Series(result.x, index = yields.index, name = "allocation_mb")
 
     return {
-        "asf_stable": float(asf_stable),
-        "asf_unstable": float(asf_unstable),
-        "asf_noncash": float(asf_noncash),
-        "asf_total": float(asf_total),
-        "rsf_cat": float(rsf_cat),
-        "rsf_hqla": float(rsf_hqla),
-        "rsf_total": float(rsf_total),
-        "nsfr_pct": float(nsfr_pct),
-        "nsfr_pass": nsfr_pct >= 100.0
+        "allocation": allocation,
+        "nii_net": float(allocation @ yields - total * deposit_rate),
+        "delta_eve": sensitivity[yields.index] @ allocation - deposit_change
     }
+
+# Trade-off table
+def build_hedge_tradeoff(
+    shares: list,
+    yields: pd.Series,
+    deposit_rate: float,
+    core_balance: float,
+    non_core_balance: float,
+    min_liquidity: float,
+    sensitivity: pd.DataFrame,
+    deposit_change: pd.Series
+) -> pd.DataFrame:
+
+    """
+    Net interest income and EVE risk for different sizes of the caterpillar.
+
+    Description:
+        The caterpillar is set to a share of the core balance, liquid assets are
+        held at the minimum and the rest is floating. This shows what the hedge
+        does to income and risk at the same time.
+
+    Args:
+        shares (list)                   : Caterpillar as a share of core, e.g. [0, 0.5, 1].
+        yields (pd.Series)              : Yield per strategy (caterpillar, floating, liquidity).
+        deposit_rate (float)            : Current client deposit rate.
+        core_balance (float)            : Core balance in MB.
+        non_core_balance (float)        : Non-core balance in MB.
+        min_liquidity (float)           : Minimum liquid assets in MB.
+        sensitivity (pd.DataFrame)      : Output from compute_strategy_sensitivity().
+        deposit_change (pd.Series)      : Change in value of the deposit per scenario (MB).
+
+    Returns:
+        pd.DataFrame: Indexed by share of core with columns caterpillar_mb, nii_net,
+            worst_delta_eve and worst_scenario.
+    """
+
+    total = core_balance + non_core_balance
+    rows = {}
+    for share in shares:
+        cat = share * core_balance
+        x = pd.Series({"caterpillar": cat, "floating": total - cat - min_liquidity, "liquidity": min_liquidity})
+        delta = sensitivity[x.index] @ x - deposit_change
+        rows[share] = {
+            "caterpillar_mb": cat,
+            "nii_net": float(x @ yields[x.index] - total * deposit_rate),
+            "worst_delta_eve": float(delta.min()),
+            "worst_scenario": delta.idxmin()
+        }
+
+    return pd.DataFrame(rows).T.rename_axis("share_of_core").infer_objects()

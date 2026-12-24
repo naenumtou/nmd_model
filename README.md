@@ -32,7 +32,7 @@ Synthetic Data → Behavioral Models → Rate Models → Valuation → Hedging �
 
 ### What makes this implementation distinctive
 - Fully reproducible — Every result can be traced back to Notebook 01's random seed.
-- Guided by BCBS 368 — Core deposit caps, repricing buckets, and rate shock scenarios follow the logic of the standard. The EVE in Notebook 06 values the deposit franchise including new business, so it is not the regulatory run-off EVE measure.
+- Guided by BCBS 368 — Core deposit caps, repricing buckets, and rate shock scenarios follow the logic of the standard. The EVE in Notebook 06 values the deposit franchise including new business, while the run-off EVE measure under the six rate scenarios is in Notebook 10.
 - No OOP — All logic implemented as standalone functions with full docstrings.
 - Modular — Each notebook can be modified or extended independently.
 
@@ -45,8 +45,10 @@ nmd_model/
 │   ├── runoff_model.pkl
 │   ├── yield_curve.pkl
 │   ├── dynamics_model.pkl
+│   ├── eve_model.pkl
 │   ├── floor_model.pkl
-│   └── hedge_model.pkl
+│   ├── hedge_model.pkl
+│   └── allocation_model.pkl
 ├── notebooks/
 │   ├── 01_data_generation.ipynb
 │   ├── 02_survival_decay.ipynb
@@ -67,6 +69,7 @@ nmd_model/
 │   ├── economic_theory.py
 │   ├── nmd_floor.py
 │   ├── caterpillar.py
+│   ├── rate_scenarios.py
 │   ├── wealth_allocation.py
 │   ├── reporting.py
 │   └── plot_function.py
@@ -79,7 +82,9 @@ nmd_model/
 │   ├── 05_replicating_portfolio.png
 │   ├── 06_economic_theory.png
 │   ├── 07_nmd_floor.png
-│   └── 08_structural_hedge.png
+│   ├── 08_structural_hedge.png
+│   ├── 09_wealth_allocation.png
+│   └── 10_irrbb_integration.png
 ├── data/          
 │   ├── processed
 │   └── raw/
@@ -101,17 +106,18 @@ NB01: Data Generation
         │     └─► survival_model.pkl (hazard by months on book, macro stress) ► NB05
         │
         ├─► NB03: Stable/Non-Stable
-        │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05
+        │     └─► stable_model.pkl (stable=85.6%) ─────────────► NB05, NB10
         │
         ├─► NB04: Deposit Rate Model
         │     └─► threshold_model.pkl (β=0.299, g=0.0050, λ⁺=0.174, λ⁻=0.519) ► NB05, NB06
         │
         ├─► NB05: Deposit Decay
-        │     └─► core_balance=3,025 MB, WAL=4.18Y (stress 3.43Y) ───────────► NB07, NB08, NB10
-        │     └─► IRRBB repricing buckets ─────────────────────► NB10
+        │     └─► core_balance=3,025 MB, WAL=4.18Y (stress 3.43Y) ───────────► NB07, NB08, NB09, NB10
+        │     └─► yield_curve.pkl ─────────────────────────────► NB08, NB09
         │
         ├─► NB06: Economic Theory (EVE)
-        │     └─► dynamics_model.pkl, EVE=915 MB, ΔEVE(+200/−200bps)=+196/−259 MB ► NB07, NB10
+        │     └─► dynamics_model.pkl ──────────────────────────► NB07, NB10
+        │     └─► eve_model.pkl (EVE=915 MB, ΔEVE(+200/−200bps)=+196/−259 MB) ► NB10
         │
         ├─► NB07: NMD Floor
         │     └─► floor_model.pkl (cost 0.0 MB, 1.3 MB at −200bps) ► NB10
@@ -120,17 +126,14 @@ NB01: Data Generation
         │     └─► hedge_model.pkl (7Y/7 tranches, net NII=127 MB) ─► NB09, NB10
         │
         └─► NB09: Wealth Allocation
-              └─► w_cat=85%, NII=172 MB, LCR=173%, NSFR=135% ──► NB10
-                  └─► Asset repricing profile ────────────────────► NB10
+              └─► allocation_model.pkl (60% / 26% / 14%, net NII=171 MB, LCR=100%, NSFR=118%) ► NB10
 
 NB10: IRRBB Integration
-  └─► 6 output tables:
-        1. NMD Model Summary
-        2. EVE Sensitivity Table
-        3. NII Sensitivity Table
-        4. Repricing Gap
-        5. Net Repricing Gap (Asset − Liability)
-        6. LCR / NSFR
+  └─► 4 output tables:
+        1. Model summary
+        2. Change in EVE (six scenarios)
+        3. Change in NII (years 1 to 3)
+        4. Repricing gap
 ```
 
 ## Project Details
@@ -439,41 +442,72 @@ Holding the core deposit in overnight assets leaves the bank exposed to falling 
 **Output:** `hedge_model.pkl`
 
 ### 9. Wealth Allocation Model
-**Purpose:** Optimally allocate core balance across Caterpillar, Floating, and Liquidity Buffer to maximise NII under EVE and liquidity constraints.
+**Purpose:** Decide how to invest the whole deposit balance of 5,040 MB: the highest net interest income that the liquidity, funding and interest rate risk constraints allow.
 
+**Method — Linear programming:**
 ```
-Maximise   NII = (w_cat × 4.85% + w_float × 2.44% + w_liq × 2.44%) × 3,823
-
-s.t.       Σwᵢ = 1              (fully invested)
-           ΔEVE ≤ 6% × core      (EVE risk limit)
-           w_liq ≥ MIN_LIQ       (liquidity floor)
-           wᵢ ≥ 0               (no short selling)
+Maximise   Σ xᵢ·yᵢ − D·d
+s.t.       Σ xᵢ = D                              (balance sheet)
+           x_caterpillar ≤ Core                  (only core funds long assets)
+           x_liquidity ≥ 30-day outflow          (LCR ≥ 100%)
+           ΔEVE = Δassets − Δdeposit ≥ −2% × D   (every rate scenario)
 ```
 
-Solved via SLSQP with 10 random restarts.
+**Optimal allocation:**
+| Strategy | Amount | Share | Yield | Net NII |
+|---|---|---|---|---|
+| Caterpillar 7Y | 3,025 MB | 60.0% | 4.93% | 126.9 MB |
+| Floating 6M | 1,322 MB | 26.2% | 3.15% | 32.0 MB |
+| Liquidity 3M | 693 MB | 13.7% | 2.44% | 11.8 MB |
+| **Total** | **5,040 MB** | **100%** | | **170.8 MB** |
 
-**Optimal Allocation:**
-| Strategy | Weight | Notional | NII |
-|---|---|---|---|
-| Caterpillar | 85% | 3,272 MB | 158 MB |
-| Floating | 0% | 0 MB | 0 MB |
-| Liquidity Buffer | 15% | 577 MB | 14 MB |
-| **Total** | **100%** | **3,849 MB** | **172 MB** |
+The core balance and the LCR set the solution; the EVE limit is not reached. LCR = 100% (liquid assets are held at the minimum, a bank would keep a buffer) and NSFR = 118% (the caterpillar is treated as loans with an 85% funding requirement).
 
-**LCR = 107% ✓** | Dynamic MIN_LIQ = 13.97% (static floor 15%)
+**What the hedge does to income and risk:**
+| Caterpillar as % of core | Net NII | Worst ΔEVE |
+|---|---|---|
+| 0% | 117 MB | −168 MB (Parallel down) |
+| 50% | 144 MB | −81 MB (Parallel down) |
+| 100% | 171 MB | −19 MB (Short rate up) |
 
-**NSFR = 149% ✓** | ASF from NMD = 4,204 MB vs RSF from assets = 2,810 MB
-
-**Asset Repricing Profile:**
-Assets concentrate at Overnight (liquidity buffer) and 5Y+ (caterpillar). No assets exist in intermediate buckets — this is intentional. The bank deliberately *borrows short* (NMD) and *invests long* (5Y bonds) to earn the term premium.
+A larger hedge lowers the risk because it offsets the long life of the core deposit, and raises income because the yield curve slopes upwards.
 
 <p align="center">
-<img width="1390" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/48e3f64c-5637-4b42-b90f-46b6472c8b24" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/09_wealth_allocation.png" />
 </p>
 
+**Output:** `allocation_model.pkl`
+
 ### 10. IRRBB Reporting
+**Purpose:** Bring all components together into one IRRBB report. Every figure is loaded from the upstream models.
+
+**Change in EVE:** Assets and deposits on book today, run off without new business, under the six scenarios of the IRRBB standard. The standard has no shock sizes for THB; the USD sizes of the original calibration (200 / 300 / 150 bps) are used as an illustration.
+
+| Scenario | Base runoff | Stressed runoff |
+|---|---|---|
+| Parallel up | −5 MB | −37 MB |
+| Parallel down | +5 MB | +41 MB |
+| Steepener | +18 MB | +2 MB |
+| Flattener | −18 MB | −10 MB |
+| Short rate up | −19 MB | −25 MB |
+| Short rate down | +19 MB | +25 MB |
+
+The worst loss is 19 MB (0.4% of deposits). If deposits run off as in the macro stress of NB02, the hedge is too long and the worst loss rises to 37 MB when rates rise.
+
+**Change in NII (constant balance sheet):**
+| Shock | Year 1 | Year 2 | Year 3 |
+|---|---|---|---|
+| +200 bps | +13 MB | +20 MB | +28 MB |
+| −200 bps | −6 MB | −19 MB | −27 MB |
+
+Falling rates reduce income more every year as the caterpillar tranches roll into lower yields, while the deposit rate has little room to fall.
+
+**Repricing gap:** Non-core deposits reprice overnight and are invested in assets of 3 to 6 months, so the cumulative gap is negative in the first six months. It turns positive afterwards and closes at zero, because assets and deposits have the same total.
+
+**Reference values, not added to ΔEVE:** the franchise value of NB06 (915 MB; +196 / −259 MB for ±200 bps), which includes new business, and the floor cost of NB07 (1.3 MB at −200 bps), which is already part of the franchise value change.
+
 <p align="center">
-<img width="1389" height="985" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="https://github.com/user-attachments/assets/f800c995-ee5c-4cf8-8bba-dd60e00014d1" />
+<img width="1390" alt="สอนการพัฒนาแบบจำลอง Non-Maturity Deposit Models (NMD Models) ตั้งแต่ต้นจนจบ" src="images/10_irrbb_integration.png" />
 </p>
 
 ## License
